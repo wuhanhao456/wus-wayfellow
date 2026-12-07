@@ -50,4 +50,33 @@ class IngredientAllocationPolicyTest {
         assertTrue(result.complete());
         assertEquals(java.util.List.of(1, 1), result.slots());
     }
+
+    @Test
+    void excludesOutputItemSlotsFromSelfAcceptingConversionIngredients() {
+        String[] items = {"minecraft:ladder", "quark:oak_ladder"};
+        int[] counts = {4, 1};
+
+        IngredientAllocationPolicy.Result missingOnlyOutput = IngredientAllocationPolicy.allocateExcludingOutput(
+            1,
+            1,
+            ignored -> true,
+            (ingredient, slot) -> true,
+            slot -> counts[slot],
+            slot -> items[slot],
+            "minecraft:ladder"
+        );
+        assertEquals(0, missingOnlyOutput.missingIngredientIndex());
+
+        IngredientAllocationPolicy.Result converted = IngredientAllocationPolicy.allocateExcludingOutput(
+            1,
+            items.length,
+            ignored -> true,
+            (ingredient, slot) -> true,
+            slot -> counts[slot],
+            slot -> items[slot],
+            "minecraft:ladder"
+        );
+        assertTrue(converted.complete());
+        assertEquals(java.util.List.of(1), converted.slots());
+    }
 }

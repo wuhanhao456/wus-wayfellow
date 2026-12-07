@@ -414,4 +414,33 @@ final class DeepMiningPolicyTest {
         assertFalse(DeepMiningPolicy.resourceChaseOwnsMovement(true, 0));
         assertTrue(DeepMiningPolicy.resourceChaseOwnsMovement(true, 1));
     }
+
+    @Test
+    void avoidsQueueingDuplicateOrAncestorSupplyGoalsDuringPreflight() {
+        assertEquals(
+            DeepMiningPolicy.PreflightGoalAction.QUEUE_NEW,
+            DeepMiningPolicy.preflightGoalAction(List.of(), "minecraft:iron_pickaxe")
+        );
+        assertEquals(
+            DeepMiningPolicy.PreflightGoalAction.QUEUE_NEW,
+            DeepMiningPolicy.preflightGoalAction(
+                List.of("minecraft:torch", "minecraft:iron_pickaxe"),
+                "minecraft:ladder"
+            )
+        );
+        assertEquals(
+            DeepMiningPolicy.PreflightGoalAction.REUSE_HEAD,
+            DeepMiningPolicy.preflightGoalAction(
+                List.of("minecraft:ladder", "minecraft:iron_pickaxe"),
+                "minecraft:ladder"
+            )
+        );
+        assertEquals(
+            DeepMiningPolicy.PreflightGoalAction.SKIP_ANCESTOR,
+            DeepMiningPolicy.preflightGoalAction(
+                List.of("minecraft:raw_iron", "minecraft:iron_ingot", "minecraft:iron_pickaxe"),
+                "minecraft:iron_pickaxe"
+            )
+        );
+    }
 }

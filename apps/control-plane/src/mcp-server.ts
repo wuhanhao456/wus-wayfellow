@@ -249,7 +249,7 @@ export function createMinecraftMcpServer({ service, blueprints, chatChannel, onA
 
   server.registerTool("mc_do", {
     title: "Give the companion a task",
-    description: "Queue one typed task and return at once (check with mc_task). spec.kind: follow, guard, move, explore, sleep, eat, fish, combat; gather, craft, smelt, provision-food, deliver, drop; store, retrieve, organize-storage, farm, ranch; modded machines inspect-machine, machine-collect, machine-feed, me-request, logistics-stock, logistics-request; magic inspect-magic, cast-spell; backpacks/equipment inspect-backpack, backpack-store, backpack-take, inspect-equipment, equip-curio, unequip-curio; build (prefer mc_build). spec.requestedBy is the player name. spec.priority=75 runs it before the current task.",
+    description: "Queue one typed task and return at once (check with mc_task). spec.kind: follow, guard, move, explore, sleep, eat, fish, combat; gather, craft, smelt (input or output itemId), provision-food, deliver, drop; store, retrieve, organize-storage, farm, ranch; modded machines inspect-machine, machine-collect, machine-feed, me-request, logistics-stock, logistics-request; magic inspect-magic, cast-spell; backpacks/equipment inspect-backpack, backpack-store, backpack-take, inspect-equipment, equip-curio, unequip-curio; build (prefer mc_build). spec.requestedBy is the player name. spec.priority=75 runs it before the current task.",
     inputSchema: { spec: taskSpecSchema },
     annotations: MUTATING,
   }, async ({ spec }) => handleTool(async () => {

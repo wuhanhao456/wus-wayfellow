@@ -113,6 +113,8 @@ public final class WayfellowNpcEntity extends PathfinderMob implements MenuProvi
     private int observedWorkAnimationSequence;
     private int clientWorkAnimationTicks;
     private long lastServerCompanionGameTime = Long.MIN_VALUE;
+    private long lastObservedInventoryFingerprint = Long.MIN_VALUE;
+    private boolean inventoryFingerprintValid;
     private String inventoryTransactionTaskOverride = "";
     private String inventoryTransactionActionOverride = "";
     private io.github.wuhanhao456.wayfellow.forge.magic.CompanionMagic magic;
@@ -497,7 +499,12 @@ public final class WayfellowNpcEntity extends PathfinderMob implements MenuProvi
             String observedAction = inventoryTransactionActionOverride.isBlank()
                 ? ledgerAction
                 : inventoryTransactionActionOverride;
-            itemTransactions.observe(gameTime, observedTaskId, observedAction, inventoryTotals());
+            long fingerprint = inventoryFingerprint();
+            if (!inventoryFingerprintValid || fingerprint != lastObservedInventoryFingerprint) {
+                itemTransactions.observe(gameTime, observedTaskId, observedAction, inventoryTotals());
+                lastObservedInventoryFingerprint = fingerprint;
+                inventoryFingerprintValid = true;
+            }
             inventoryTransactionTaskOverride = "";
             inventoryTransactionActionOverride = "";
         }
@@ -522,8 +529,21 @@ public final class WayfellowNpcEntity extends PathfinderMob implements MenuProvi
             action == null ? "inventory-change" : action,
             inventoryTotals()
         );
+        lastObservedInventoryFingerprint = inventoryFingerprint();
+        inventoryFingerprintValid = true;
         inventoryTransactionTaskOverride = "";
         inventoryTransactionActionOverride = "";
+    }
+
+    private long inventoryFingerprint() {
+        long hash = 0x9E3779B97F4A7C15L;
+        for (int slot = 0; slot < INVENTORY_SIZE; slot++) {
+            ItemStack stack = inventory.getStackInSlot(slot);
+            if (stack.isEmpty()) continue;
+            long itemHash = System.identityHashCode(stack.getItem());
+            hash = Long.rotateLeft(hash ^ (itemHash * 0xBF58476D1CE4E5B9L ^ ((long) slot << 24) ^ stack.getCount()), 13);
+        }
+        return hash;
     }
 
     List<ItemTransactionLedger.Entry> recentItemTransactions() {

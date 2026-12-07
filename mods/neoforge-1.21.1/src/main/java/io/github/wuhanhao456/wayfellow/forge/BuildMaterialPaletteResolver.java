@@ -3,6 +3,7 @@ package io.github.wuhanhao456.wayfellow.forge;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceLocation;
@@ -24,6 +25,8 @@ import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.server.level.ServerLevel;
 
 import java.util.Collection;
@@ -1070,23 +1073,53 @@ final class BuildMaterialPaletteResolver {
         Map<String, Integer> nearby = new HashMap<>();
         if (origin != null) {
             Map<BlockPos, String> candidates = new LinkedHashMap<>();
+            int minX = origin.getX() - RESOURCE_SCAN_RADIUS;
+            int maxX = origin.getX() + RESOURCE_SCAN_RADIUS;
+            int minZ = origin.getZ() - RESOURCE_SCAN_RADIUS;
+            int maxZ = origin.getZ() + RESOURCE_SCAN_RADIUS;
             int minY = Math.max(level.getMinBuildHeight(), origin.getY() + RESOURCE_SCAN_MIN_Y);
             int maxY = Math.min(level.getMaxBuildHeight() - 1, origin.getY() + RESOURCE_SCAN_MAX_Y);
+            int minChunkX = SectionPos.blockToSectionCoord(minX);
+            int maxChunkX = SectionPos.blockToSectionCoord(maxX);
+            int minChunkZ = SectionPos.blockToSectionCoord(minZ);
+            int maxChunkZ = SectionPos.blockToSectionCoord(maxZ);
+            int minSecY = SectionPos.blockToSectionCoord(minY);
+            int maxSecY = SectionPos.blockToSectionCoord(maxY);
+            BlockPos.MutableBlockPos mutable = new BlockPos.MutableBlockPos();
             scan:
-            for (int x = origin.getX() - RESOURCE_SCAN_RADIUS; x <= origin.getX() + RESOURCE_SCAN_RADIUS; x++) {
-                for (int z = origin.getZ() - RESOURCE_SCAN_RADIUS; z <= origin.getZ() + RESOURCE_SCAN_RADIUS; z++) {
-                    BlockPos column = new BlockPos(x, origin.getY(), z);
-                    if (!level.hasChunkAt(column)) continue;
-                    for (int y = minY; y <= maxY; y++) {
-                        BlockPos position = new BlockPos(x, y, z);
-                        BlockState state = level.getBlockState(position);
-                        String blockId = id(state.getBlock());
-                        if (!naturalSources.contains(blockId)
-                            || !state.is(BlockTags.LOGS)
-                            || !BuildMaterialPalettePolicy.naturalTrunkId(blockId)
-                            || withinHomeProtection(level, homeState, position)) continue;
-                        candidates.put(position.immutable(), blockId);
-                        if (candidates.size() >= RESOURCE_SCAN_MAX_LOGS) break scan;
+            for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+                int chunkMinX = Math.max(minX, SectionPos.sectionToBlockCoord(cx));
+                int chunkMaxX = Math.min(maxX, SectionPos.sectionToBlockCoord(cx) + 15);
+                for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                    LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                    if (chunk == null) continue;
+                    int chunkMinZ = Math.max(minZ, SectionPos.sectionToBlockCoord(cz));
+                    int chunkMaxZ = Math.min(maxZ, SectionPos.sectionToBlockCoord(cz) + 15);
+                    LevelChunkSection[] sections = chunk.getSections();
+                    for (int secY = minSecY; secY <= maxSecY; secY++) {
+                        int secIndex = level.getSectionIndexFromSectionY(secY);
+                        if (secIndex < 0 || secIndex >= sections.length) continue;
+                        LevelChunkSection section = sections[secIndex];
+                        if (section == null || section.hasOnlyAir() || !section.maybeHas(s -> s.is(BlockTags.LOGS))) continue;
+                        int secMinY = Math.max(minY, SectionPos.sectionToBlockCoord(secY));
+                        int secMaxY = Math.min(maxY, SectionPos.sectionToBlockCoord(secY) + 15);
+                        for (int y = secMinY; y <= secMaxY; y++) {
+                            int ly = y & 15;
+                            for (int x = chunkMinX; x <= chunkMaxX; x++) {
+                                int lx = x & 15;
+                                for (int z = chunkMinZ; z <= chunkMaxZ; z++) {
+                                    BlockState state = section.getBlockState(lx, ly, z & 15);
+                                    if (!state.is(BlockTags.LOGS)) continue;
+                                    String blockId = id(state.getBlock());
+                                    if (!naturalSources.contains(blockId)
+                                        || !BuildMaterialPalettePolicy.naturalTrunkId(blockId)) continue;
+                                    mutable.set(x, y, z);
+                                    if (withinHomeProtection(level, homeState, mutable)) continue;
+                                    candidates.put(mutable.immutable(), blockId);
+                                    if (candidates.size() >= RESOURCE_SCAN_MAX_LOGS) break scan;
+                                }
+                            }
+                        }
                     }
                 }
             }

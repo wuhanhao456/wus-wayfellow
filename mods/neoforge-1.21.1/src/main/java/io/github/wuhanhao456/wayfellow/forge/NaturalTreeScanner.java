@@ -14,18 +14,22 @@ import java.util.Comparator;
 import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import net.minecraft.world.level.block.Block;
 
 /** Conservative loaded-chunk-only classifier for harvestable natural trees. */
 @SuppressWarnings("deprecation")
 final class NaturalTreeScanner {
+    private static final Map<Block, String> TRUNK_FAMILY_CACHE = new ConcurrentHashMap<>();
+
     record Cluster(Set<BlockPos> logs, boolean natural) {}
 
     private NaturalTreeScanner() {}
 
     static Cluster inspect(ServerLevel level, BlockPos seed, int maximumLogs) {
         BlockState seedState = level.getBlockState(seed);
-        if (!isNaturalTrunk(seedState)) return new Cluster(Set.of(), false);
         String family = trunkFamily(seedState);
         if (family.isBlank()) return new Cluster(Set.of(), false);
 
@@ -33,7 +37,9 @@ final class NaturalTreeScanner {
         Set<BlockPos> logs = new LinkedHashSet<>();
         Set<BlockPos> visited = new LinkedHashSet<>();
         Deque<BlockPos> frontier = new ArrayDeque<>();
-        frontier.add(seed.immutable());
+        BlockPos immutableSeed = seed.immutable();
+        visited.add(immutableSeed);
+        frontier.add(immutableSeed);
         boolean verticalPair = false;
         boolean overflow = false;
         int minX = seed.getX();
@@ -44,28 +50,31 @@ final class NaturalTreeScanner {
         int maxZ = seed.getZ();
         while (!frontier.isEmpty()) {
             BlockPos position = frontier.removeFirst();
-            if (!visited.add(position) || !level.hasChunkAt(position)) continue;
+            if (!level.hasChunkAt(position)) continue;
             BlockState state = level.getBlockState(position);
             if (!family.equals(trunkFamily(state))) continue;
             if (logs.size() >= limit) {
                 overflow = true;
                 continue;
             }
-            logs.add(position.immutable());
+            logs.add(position);
             minX = Math.min(minX, position.getX());
             maxX = Math.max(maxX, position.getX());
             minY = Math.min(minY, position.getY());
             maxY = Math.max(maxY, position.getY());
             minZ = Math.min(minZ, position.getZ());
             maxZ = Math.max(maxZ, position.getZ());
-            if (family.equals(trunkFamily(level.getBlockState(position.above())))
-                || family.equals(trunkFamily(level.getBlockState(position.below())))) {
+            if (!verticalPair
+                && (family.equals(trunkFamily(level.getBlockState(position.above())))
+                    || family.equals(trunkFamily(level.getBlockState(position.below()))))) {
                 verticalPair = true;
             }
             for (int dx = -1; dx <= 1; dx++) {
                 for (int dy = -1; dy <= 1; dy++) {
                     for (int dz = -1; dz <= 1; dz++) {
-                        if (dx != 0 || dy != 0 || dz != 0) frontier.addLast(position.offset(dx, dy, dz));
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        BlockPos neighbor = position.offset(dx, dy, dz);
+                        if (visited.add(neighbor)) frontier.addLast(neighbor);
                     }
                 }
             }
@@ -104,17 +113,18 @@ final class NaturalTreeScanner {
         return List.copyOf(ordered);
     }
 
-    private static boolean isNaturalTrunk(BlockState state) {
-        if (!state.is(BlockTags.LOGS)) return false;
-        String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-        return BuildMaterialPalettePolicy.naturalTrunkId(id);
-    }
-
     private static String trunkFamily(BlockState state) {
-        if (!isNaturalTrunk(state)) return "";
-        return BuildMaterialPalettePolicy.naturalTrunkFamily(
-            BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString()
-        );
+        if (!state.is(BlockTags.LOGS)) return "";
+        Block block = state.getBlock();
+        String cached = TRUNK_FAMILY_CACHE.get(block);
+        if (cached != null) return cached;
+        String id = BuiltInRegistries.BLOCK.getKey(block).toString();
+        String family = BuildMaterialPalettePolicy.naturalTrunkId(id)
+            ? BuildMaterialPalettePolicy.naturalTrunkFamily(id)
+            : "";
+        if (TRUNK_FAMILY_CACHE.size() > 2048) TRUNK_FAMILY_CACHE.clear();
+        TRUNK_FAMILY_CACHE.put(block, family);
+        return family;
     }
 
     private static boolean isNaturalSupport(BlockState state) {
@@ -131,14 +141,21 @@ final class NaturalTreeScanner {
         String family,
         int highestLogY
     ) {
+        boolean isCrimson = family.endsWith(":crimson");
+        boolean isWarped = !isCrimson && family.endsWith(":warped");
         for (BlockPos log : logs) {
-            if (log.getY() < highestLogY - 1 || !hasCanopyNearby(level, log, family)) continue;
+            if (log.getY() < highestLogY - 1 || !hasCanopyNearby(level, log, isCrimson, isWarped)) continue;
             return true;
         }
         return false;
     }
 
-    private static boolean hasCanopyNearby(ServerLevel level, BlockPos trunk, String family) {
+    private static boolean hasCanopyNearby(
+        ServerLevel level,
+        BlockPos trunk,
+        boolean isCrimson,
+        boolean isWarped
+    ) {
         BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
         for (int dx = -2; dx <= 2; dx++) {
             for (int dy = -1; dy <= 4; dy++) {
@@ -146,6 +163,7 @@ final class NaturalTreeScanner {
                     probe.set(trunk.getX() + dx, trunk.getY() + dy, trunk.getZ() + dz);
                     if (!level.hasChunkAt(probe)) continue;
                     BlockState state = level.getBlockState(probe);
+                    if (state.isAir()) continue;
                     if (state.getBlock() instanceof LeavesBlock
                         && state.hasProperty(LeavesBlock.PERSISTENT)
                         && state.hasProperty(LeavesBlock.DISTANCE)
@@ -153,16 +171,11 @@ final class NaturalTreeScanner {
                             state.getValue(LeavesBlock.PERSISTENT),
                             state.getValue(LeavesBlock.DISTANCE)
                         )) return true;
-                    String path = BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
-                    if (matchesNetherCanopy(family, path)) return true;
+                    if (isCrimson && state.is(Blocks.NETHER_WART_BLOCK)) return true;
+                    if (isWarped && state.is(Blocks.WARPED_WART_BLOCK)) return true;
                 }
             }
         }
         return false;
-    }
-
-    private static boolean matchesNetherCanopy(String family, String canopyPath) {
-        return (family.endsWith(":crimson") && canopyPath.equals("nether_wart_block"))
-            || (family.endsWith(":warped") && canopyPath.equals("warped_wart_block"));
     }
 }

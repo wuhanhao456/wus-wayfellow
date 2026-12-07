@@ -5,7 +5,9 @@ import io.github.wuhanhao456.wayfellow.network.FacilityScanOrder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
@@ -17,14 +19,67 @@ import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameRules;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @SuppressWarnings("deprecation")
 public final class NpcSnapshotFactory {
+    private record FacilityDescriptor(String blockId, String type, String name, List<String> tags) {}
+
+    private static Map<Block, FacilityDescriptor> facilityByBlock;
+
+    private static Map<Block, FacilityDescriptor> facilityByBlock() {
+        if (facilityByBlock == null) facilityByBlock = buildFacilityDescriptors();
+        return facilityByBlock;
+    }
+
+    private static Map<Block, FacilityDescriptor> buildFacilityDescriptors() {
+        Map<Block, FacilityDescriptor> map = new IdentityHashMap<>(24);
+        map.put(Blocks.CRAFTING_TABLE, new FacilityDescriptor(
+            "minecraft:crafting_table", "workstation", "Observed crafting table",
+            List.of("crafting_table", "workstation")));
+        for (Block furnace : List.of(Blocks.FURNACE, Blocks.BLAST_FURNACE, Blocks.SMOKER)) {
+            String path = BuiltInRegistries.BLOCK.getKey(furnace).getPath();
+            map.put(furnace, new FacilityDescriptor(
+                "minecraft:" + path, "workstation", "Observed furnace",
+                List.of("furnace", path, "workstation")));
+        }
+        map.put(Blocks.CHEST, new FacilityDescriptor(
+            "minecraft:chest", "storage", "Observed storage", List.of("chest", "storage")));
+        map.put(Blocks.TRAPPED_CHEST, new FacilityDescriptor(
+            "minecraft:trapped_chest", "storage", "Observed storage", List.of("chest", "storage")));
+        map.put(Blocks.BARREL, new FacilityDescriptor(
+            "minecraft:barrel", "storage", "Observed storage", List.of("barrel", "storage")));
+        map.put(Blocks.FARMLAND, new FacilityDescriptor(
+            "minecraft:farmland", "farm", "Observed crop farmland", List.of("crop", "farmland")));
+        map.put(Blocks.COMPOSTER, new FacilityDescriptor(
+            "minecraft:composter", "farm", "Observed farm composter", List.of("crop", "composter")));
+        for (Block portal : List.of(Blocks.NETHER_PORTAL, Blocks.END_PORTAL, Blocks.END_GATEWAY)) {
+            String path = BuiltInRegistries.BLOCK.getKey(portal).getPath();
+            map.put(portal, new FacilityDescriptor(
+                "minecraft:" + path, "portal", "Observed portal", List.of("portal", path)));
+        }
+        for (Block redstone : List.of(
+            Blocks.REDSTONE_WIRE, Blocks.REPEATER, Blocks.COMPARATOR, Blocks.OBSERVER,
+            Blocks.PISTON, Blocks.STICKY_PISTON, Blocks.HOPPER, Blocks.DISPENSER, Blocks.DROPPER
+        )) {
+            String path = BuiltInRegistries.BLOCK.getKey(redstone).getPath();
+            map.put(redstone, new FacilityDescriptor(
+                "minecraft:" + path, "redstone", "Observed redstone component", List.of("redstone", path)));
+        }
+        return map;
+    }
+
     private long sequence;
 
     public JsonObject capture(WayfellowNpcEntity npc, ServerPlayer owner, BridgeConfig config) {
@@ -134,80 +189,51 @@ public final class NpcSnapshotFactory {
         JsonArray result = new JsonArray();
         BlockPos center = npc.blockPosition();
         BlockPos.MutableBlockPos position = new BlockPos.MutableBlockPos();
+        ServerLevel serverLevel = npc.level() instanceof ServerLevel sl ? sl : null;
+        int cachedChunkX = Integer.MIN_VALUE;
+        int cachedChunkZ = Integer.MIN_VALUE;
+        LevelChunk cachedChunk = null;
         for (FacilityScanOrder.Offset offset : FacilityScanOrder.within(config.observeRadius)) {
-            position.set(center.getX() + offset.x(), center.getY() + offset.y(), center.getZ() + offset.z());
-            if (!npc.level().hasChunkAt(position)) continue;
-            JsonObject facility = observedFacility(npc, position);
-            if (facility == null) continue;
-            result.add(facility);
+            int x = center.getX() + offset.x();
+            int y = center.getY() + offset.y();
+            int z = center.getZ() + offset.z();
+            position.set(x, y, z);
+            BlockState state;
+            if (serverLevel != null) {
+                if (serverLevel.isOutsideBuildHeight(y)) continue;
+                int cx = SectionPos.blockToSectionCoord(x);
+                int cz = SectionPos.blockToSectionCoord(z);
+                if (cx != cachedChunkX || cz != cachedChunkZ) {
+                    cachedChunkX = cx;
+                    cachedChunkZ = cz;
+                    cachedChunk = serverLevel.getChunkSource().getChunkNow(cx, cz);
+                }
+                if (cachedChunk == null) continue;
+                state = cachedChunk.getBlockState(position);
+            } else {
+                if (!npc.level().hasChunkAt(position)) continue;
+                state = npc.level().getBlockState(position);
+            }
+            if (state.isAir()) continue;
+            FacilityDescriptor descriptor = facilityByBlock().get(state.getBlock());
+            if (descriptor == null) continue;
+            result.add(observedFacility(position, descriptor));
             if (result.size() >= 64) break;
         }
         return result;
     }
 
-    private JsonObject observedFacility(WayfellowNpcEntity npc, BlockPos position) {
-        String blockId = BuiltInRegistries.BLOCK.getKey(npc.level().getBlockState(position).getBlock()).toString();
-        String type = null;
-        String name = null;
-        JsonArray tags = new JsonArray();
-        switch (blockId) {
-            case "minecraft:crafting_table" -> {
-                type = "workstation";
-                name = "Observed crafting table";
-                tags.add("crafting_table");
-                tags.add("workstation");
-            }
-            case "minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker" -> {
-                type = "workstation";
-                name = "Observed furnace";
-                tags.add("furnace");
-                tags.add(blockId.substring("minecraft:".length()));
-                tags.add("workstation");
-            }
-            case "minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel" -> {
-                type = "storage";
-                name = "Observed storage";
-                tags.add(blockId.endsWith("barrel") ? "barrel" : "chest");
-                tags.add("storage");
-            }
-            case "minecraft:farmland" -> {
-                type = "farm";
-                name = "Observed crop farmland";
-                tags.add("crop");
-                tags.add("farmland");
-            }
-            case "minecraft:composter" -> {
-                type = "farm";
-                name = "Observed farm composter";
-                tags.add("crop");
-                tags.add("composter");
-            }
-            case "minecraft:nether_portal", "minecraft:end_portal", "minecraft:end_gateway" -> {
-                type = "portal";
-                name = "Observed portal";
-                tags.add("portal");
-                tags.add(blockId.substring("minecraft:".length()));
-            }
-            case "minecraft:redstone_wire", "minecraft:repeater", "minecraft:comparator",
-                 "minecraft:observer", "minecraft:piston", "minecraft:sticky_piston",
-                 "minecraft:hopper", "minecraft:dispenser", "minecraft:dropper" -> {
-                type = "redstone";
-                name = "Observed redstone component";
-                tags.add("redstone");
-                tags.add(blockId.substring("minecraft:".length()));
-            }
-            default -> {
-                return null;
-            }
-        }
+    private JsonObject observedFacility(BlockPos position, FacilityDescriptor descriptor) {
         JsonObject facility = new JsonObject();
-        facility.addProperty("type", type);
-        facility.addProperty("name", name);
+        facility.addProperty("type", descriptor.type());
+        facility.addProperty("name", descriptor.name());
         facility.add("position", vector(position.getX(), position.getY(), position.getZ()));
+        JsonArray tags = new JsonArray();
+        for (String tag : descriptor.tags()) tags.add(tag);
         facility.add("tags", tags);
         JsonObject properties = new JsonObject();
         properties.addProperty("source", "forge.snapshot");
-        properties.addProperty("blockId", blockId);
+        properties.addProperty("blockId", descriptor.blockId());
         facility.add("properties", properties);
         return facility;
     }

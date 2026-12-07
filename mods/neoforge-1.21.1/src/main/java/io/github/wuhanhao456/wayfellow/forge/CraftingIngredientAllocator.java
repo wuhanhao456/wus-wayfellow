@@ -12,12 +12,40 @@ final class CraftingIngredientAllocator {
     private CraftingIngredientAllocator() {}
 
     static List<Integer> allocate(List<Ingredient> ingredients, int slotCount, IntFunction<ItemStack> stackAt) {
-        IngredientAllocationPolicy.Result result = allocatePolicy(ingredients, slotCount, stackAt);
+        return allocateExcludingOutput(ingredients, slotCount, stackAt, "");
+    }
+
+    static List<Integer> allocateExcludingOutput(
+        List<Ingredient> ingredients,
+        int slotCount,
+        IntFunction<ItemStack> stackAt,
+        String excludedOutputItemId
+    ) {
+        IngredientAllocationPolicy.Result result = allocatePolicy(
+            ingredients,
+            slotCount,
+            stackAt,
+            excludedOutputItemId
+        );
         return result.complete() ? result.slots() : null;
     }
 
     static Ingredient firstMissing(List<Ingredient> ingredients, int slotCount, IntFunction<ItemStack> stackAt) {
-        IngredientAllocationPolicy.Result result = allocatePolicy(ingredients, slotCount, stackAt);
+        return firstMissingExcludingOutput(ingredients, slotCount, stackAt, "");
+    }
+
+    static Ingredient firstMissingExcludingOutput(
+        List<Ingredient> ingredients,
+        int slotCount,
+        IntFunction<ItemStack> stackAt,
+        String excludedOutputItemId
+    ) {
+        IngredientAllocationPolicy.Result result = allocatePolicy(
+            ingredients,
+            slotCount,
+            stackAt,
+            excludedOutputItemId
+        );
         return result.complete() ? null : ingredients.get(result.missingIngredientIndex());
     }
 
@@ -62,14 +90,22 @@ final class CraftingIngredientAllocator {
     private static IngredientAllocationPolicy.Result allocatePolicy(
         List<Ingredient> ingredients,
         int slotCount,
-        IntFunction<ItemStack> stackAt
+        IntFunction<ItemStack> stackAt,
+        String excludedOutputItemId
     ) {
-        return IngredientAllocationPolicy.allocate(
+        return IngredientAllocationPolicy.allocateExcludingOutput(
             ingredients.size(),
             slotCount,
             index -> !ingredients.get(index).isEmpty(),
             (ingredient, slot) -> ingredients.get(ingredient).test(stackAt.apply(slot)),
-            slot -> stackAt.apply(slot).getCount()
+            slot -> stackAt.apply(slot).getCount(),
+            slot -> {
+                ItemStack stack = stackAt.apply(slot);
+                return stack == null || stack.isEmpty()
+                    ? ""
+                    : BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+            },
+            excludedOutputItemId
         );
     }
 }

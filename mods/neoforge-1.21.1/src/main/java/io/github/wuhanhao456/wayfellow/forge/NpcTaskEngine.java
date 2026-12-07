@@ -13,6 +13,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonElement;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.SectionPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -57,6 +58,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.item.crafting.RecipeManager;
 import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.level.storage.loot.BuiltInLootTables;
 import net.minecraft.world.level.storage.loot.LootParams;
@@ -65,6 +67,7 @@ import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.Block;
@@ -81,6 +84,8 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.AABB;
@@ -93,10 +98,12 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -104,6 +111,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 
 @SuppressWarnings("deprecation")
@@ -253,9 +261,19 @@ public final class NpcTaskEngine {
     private float assistTargetLowestHealth = Float.POSITIVE_INFINITY;
     private UUID suppressedAssistTargetId;
     private int suppressedAssistTargetUntil;
+    private static final Map<Block, String> BLOCK_ID_CACHE = new ConcurrentHashMap<>();
+    private static final Map<Item, String> ITEM_ID_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, int[][]> STAND_OFFSET_CACHE = new ConcurrentHashMap<>();
+
     private boolean suspendedForDowned;
     /** The most recent environmental build failure, retained for explicit retry. */
     private ActiveWork recoverableBuild;
+    private ChunkPos lastTicketedMoveChunk;
+    private ServerLevel lastTicketedMoveLevel;
+    private int gatherMemoToolsSignature = Integer.MIN_VALUE;
+    private boolean gatherMemoCreative;
+    private RecipeManager gatherMemoRecipeManager;
+    private final Map<BlockState, Boolean> foodSourceCropMemo = new IdentityHashMap<>();
 
     public NpcTaskEngine(WayfellowNpcEntity npc, BridgeConfig config) {
         this.npc = npc;
@@ -1030,12 +1048,16 @@ public final class NpcTaskEngine {
     }
 
     private boolean compactBackpackIfNeeded(ActiveWork work) {
-        List<InventoryCompactionPolicy.Slot> slots = new ArrayList<>();
         int occupied = 0;
+        for (int slot = 0; slot < WayfellowNpcEntity.BACKPACK_SIZE; slot++) {
+            if (!npc.inventory().getStackInSlot(slot).isEmpty()) occupied++;
+        }
+        if (WayfellowNpcEntity.BACKPACK_SIZE - occupied > 1) return false;
+
+        List<InventoryCompactionPolicy.Slot> slots = new ArrayList<>(occupied);
         for (int slot = 0; slot < WayfellowNpcEntity.BACKPACK_SIZE; slot++) {
             ItemStack stack = npc.inventory().getStackInSlot(slot);
             if (stack.isEmpty()) continue;
-            occupied++;
             slots.add(new InventoryCompactionPolicy.Slot(
                 slot,
                 CraftingIngredientAllocator.stackKey(stack),
@@ -1043,7 +1065,6 @@ public final class NpcTaskEngine {
                 stack.getMaxStackSize()
             ));
         }
-        if (WayfellowNpcEntity.BACKPACK_SIZE - occupied > 1) return false;
 
         List<InventoryCompactionPolicy.Transfer> transfers = InventoryCompactionPolicy.plan(
             WayfellowNpcEntity.BACKPACK_SIZE,
@@ -1329,11 +1350,32 @@ public final class NpcTaskEngine {
         double step = Math.min(24.0, horizontal);
         int x = (int) Math.floor(npc.getX() + direction.x / horizontal * step);
         int z = (int) Math.floor(npc.getZ() + direction.z / horizontal * step);
-        ChunkPos chunk = new ChunkPos(x >> 4, z >> 4);
-        level.getChunkSource().addRegionTicket(TASK_CHUNK_TICKET, chunk, 2, npc.getUUID());
-        level.getChunk(chunk.x, chunk.z);
-        int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+        int y = ensureStepChunkLoaded(level, x, z)
+            ? level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z)
+            : npc.blockPosition().getY();
         return npc.getNavigation().moveTo(x + 0.5, y, z + 0.5, speed);
+    }
+
+    private boolean ensureStepChunkLoaded(ServerLevel level, int blockX, int blockZ) {
+        int chunkX = SectionPos.blockToSectionCoord(blockX);
+        int chunkZ = SectionPos.blockToSectionCoord(blockZ);
+        boolean loaded = level.hasChunk(chunkX, chunkZ);
+        boolean dedicated = level.getServer() != null && level.getServer().isDedicatedServer();
+        if (!CompanionServerPolicy.get().mayForceLoadChunks(dedicated)) {
+            return loaded;
+        }
+        if (loaded && lastTicketedMoveLevel == level
+            && lastTicketedMoveChunk != null
+            && lastTicketedMoveChunk.x == chunkX
+            && lastTicketedMoveChunk.z == chunkZ) {
+            return true;
+        }
+        ChunkPos chunk = new ChunkPos(chunkX, chunkZ);
+        level.getChunkSource().addRegionTicket(TASK_CHUNK_TICKET, chunk, 2, npc.getUUID());
+        if (!loaded) level.getChunk(chunkX, chunkZ);
+        lastTicketedMoveLevel = level;
+        lastTicketedMoveChunk = chunk;
+        return true;
     }
 
     private void tickAerialFollow(ServerPlayer owner, FollowMovementPolicy.Mode mode) {
@@ -1591,7 +1633,7 @@ public final class NpcTaskEngine {
             work.requestedCount = requested;
         }
         if (hasCraftGatherPrerequisite(work) && tickCraftGatherPrerequisite(work)) return;
-        npc.absorbNearbyItems(2.5);
+        if (work.ticks % 4 == 0 || work.ticks - work.lastActionTick <= 20) npc.absorbNearbyItems(2.5);
         int gathered = currentGatherProgress(work, itemId, requested);
         work.completed = gathered;
         if (gathered >= requested) {
@@ -1797,7 +1839,9 @@ public final class NpcTaskEngine {
             fail(work, "配方没有产物", "EMPTY_RECIPE_RESULT");
             return;
         }
-        List<Integer> ingredients = npc.creativeResources() ? List.of() : allocateIngredients(work.recipe.getIngredients());
+        List<Integer> ingredients = npc.creativeResources()
+            ? List.of()
+            : allocateIngredientsForOutput(work.recipe.getIngredients(), itemId);
         if (!npc.creativeResources() && ingredients == null) {
             if (craftMissingIngredient(work, work.recipe, 0, new HashSet<>())) return;
             if (prepareCraftPrerequisite(work, itemId, work.recipe)) return;
@@ -2339,6 +2383,8 @@ public final class NpcTaskEngine {
             npc.getLookControl().setLookAt(sheep, 30.0F, 30.0F);
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return true;
         }
         double centerDistance = npc.distanceTo(sheep);
@@ -2352,10 +2398,15 @@ public final class NpcTaskEngine {
             npc.fallDistance = 0;
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             npc.setStatus("已传送到远处羊群附近");
             return false;
         }
-        if (npc.getNavigation().isDone()) {
+        if (npc.getNavigation().isDone()
+            && (work.lastNavAttemptTick < 0
+                || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS)) {
+            work.lastNavAttemptTick = work.ticks;
             BlockPos target = sheep.blockPosition();
             Path path = npc.getNavigation().createPath(target, 2);
             if (path != null) npc.getNavigation().moveTo(path, speed);
@@ -2646,7 +2697,7 @@ public final class NpcTaskEngine {
             && gatheredItem != Items.AIR
             && !canInsert(new ItemStack(gatheredItem))
             && tickMiningInventoryCleanup(work, null, itemId, 1)) return true;
-        npc.absorbNearbyItems(2.5);
+        if (work.ticks % 4 == 0 || work.ticks - work.lastActionTick <= 20) npc.absorbNearbyItems(2.5);
         int gathered = GatherProgressPolicy.includingExternalSupply(
             work.craftGatherCompleted,
             work.craftGatherInitialCount,
@@ -2980,17 +3031,25 @@ public final class NpcTaskEngine {
         BlockPos current = npc.blockPosition();
         int surfaceY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, current.getX(), current.getZ());
         BlockPos origin = new BlockPos(current.getX(), surfaceY, current.getZ());
-        return findBlockAt(origin, position -> {
-            if (!level.hasChunkAt(position) || work.skippedGatherTargets.contains(position)
-                || !isSafeGatherSeed(position, selector)
-                || !hasSafeGatherStand(position, GATHER_INTERACTION_REACH)) return false;
-            int candidateSurfaceY = level.getHeight(
-                Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
-                position.getX(),
-                position.getZ()
-            );
-            return NpcLifeSkillPolicy.isSurfacePlantSource(position.getY(), candidateSurfaceY);
-        }, radius, 4);
+        ensureGatherMemoFresh();
+        return findBlockAtFiltered(
+            origin,
+            state -> matchesGatherStateInScan(state, selector),
+            position -> {
+                if (!level.hasChunkAt(position) || work.skippedGatherTargets.contains(position)
+                    || !isSafeGatherSeed(position, selector)
+                    || !hasSafeGatherStand(position, GATHER_INTERACTION_REACH)) return false;
+                int candidateSurfaceY = level.getHeight(
+                    Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                    position.getX(),
+                    position.getZ()
+                );
+                return NpcLifeSkillPolicy.isSurfacePlantSource(position.getY(), candidateSurfaceY);
+            },
+            radius,
+            4,
+            -1
+        );
     }
 
     private boolean switchDeepCoalGatherToCharcoal(ActiveWork work, String gatherSelector) {
@@ -3078,7 +3137,7 @@ public final class NpcTaskEngine {
         Recipe<?> recipe = findCraftRecipe(outputId, materialContextId);
         if (recipe == null) return false;
         boolean requiresTable = !recipe.canCraftInDimensions(2, 2);
-        List<Integer> ingredients = allocateIngredients(recipe.getIngredients());
+        List<Integer> ingredients = allocateIngredientsForOutput(recipe.getIngredients(), outputId);
         if (ingredients == null) {
             if (craftMissingIngredient(work, recipe, materialContextId, 0, new HashSet<>())) return true;
             return false;
@@ -3103,12 +3162,45 @@ public final class NpcTaskEngine {
     }
 
     private void tickSmelt(ActiveWork work) {
-        String inputId = string(work.spec, "itemId", "");
+        String requestedItemId = string(work.spec, "itemId", "");
         int requested = integer(work.spec, "count", 1);
-        if (!work.initialized) {
-            work.recipe = findCookingRecipe(inputId);
+        if (!work.initialized || work.recipe == null) {
+            String candidateInput = (work.smeltInputItemId != null && !work.smeltInputItemId.isBlank())
+                ? work.smeltInputItemId
+                : requestedItemId;
+            work.recipe = findCookingRecipe(candidateInput);
+            if (work.recipe != null) {
+                work.smeltInputItemId = candidateInput;
+            } else {
+                BuildMaterialPrerequisitePolicy.MaterialPlan plan =
+                    BuildMaterialPrerequisitePolicy.plan(requestedItemId);
+                List<BuildMaterialPrerequisitePolicy.Requirement> preferred =
+                    plan.action() == BuildMaterialPrerequisitePolicy.Action.SMELT
+                        ? plan.upstreamRequirements()
+                        : List.of();
+                Recipe<?> byOutput = findCookingRecipeByOutput(requestedItemId, preferred);
+                if (byOutput != null && !byOutput.getIngredients().isEmpty()) {
+                    List<List<String>> allOptions = recipeIngredientOptions(byOutput);
+                    List<String> inputOptions = allOptions.isEmpty() ? List.of() : allOptions.get(0);
+                    List<String> preferredInputIds = preferred.stream()
+                        .map(BuildMaterialPrerequisitePolicy.Requirement::selector)
+                        .map(this::concreteBuildMaterialId)
+                        .filter(candidateId -> !candidateId.isBlank())
+                        .distinct()
+                        .toList();
+                    String resolvedInputId = SmeltingRecipeSelectionPolicy.selectInputItemId(
+                        inputOptions,
+                        currentInventoryItemIds(),
+                        preferredInputIds
+                    );
+                    if (!resolvedInputId.isBlank()) {
+                        work.recipe = byOutput;
+                        work.smeltInputItemId = resolvedInputId;
+                    }
+                }
+            }
             if (work.recipe == null) {
-                fail(work, "没有找到 " + inputId + " 的烧炼配方", "RECIPE_NOT_FOUND");
+                fail(work, "没有找到 " + requestedItemId + " 的烧炼配方", "RECIPE_NOT_FOUND");
                 return;
             }
             work.initialized = true;
@@ -3124,6 +3216,11 @@ public final class NpcTaskEngine {
         }
         if (hasCraftGatherPrerequisite(work) && tickCraftGatherPrerequisite(work)) return;
 
+        String inputId = (work.smeltInputItemId != null && !work.smeltInputItemId.isBlank())
+            ? work.smeltInputItemId
+            : requestedItemId;
+        int outputPerInput = Math.max(1, work.recipe.getResultItem(npc.level().registryAccess()).getCount());
+        int requiredInputs = Math.max(1, (requested + outputPerInput - 1) / outputPerInput);
         String workstationId = cookingWorkstation(work.recipe.getType());
         if (work.workstation != null) {
             SmeltingWorkstationPolicy.Validation validation = validateSmeltingWorkstation(
@@ -3138,7 +3235,7 @@ public final class NpcTaskEngine {
             }
         }
         if (!npc.creativeResources()) {
-            int missingInput = SmeltingPrerequisitePolicy.missingInput(requested, work.loaded, inventoryCount(inputId));
+            int missingInput = SmeltingPrerequisitePolicy.missingInput(requiredInputs, work.loaded, inventoryCount(inputId));
             if (missingInput > 0) {
                 if (prepareSmeltingInputTool(work, inputId)) return;
                 beginCraftGather(work, inputId, missingInput,
@@ -3147,7 +3244,6 @@ public final class NpcTaskEngine {
             }
         }
         if (work.workstation == null) {
-            int outputPerInput = Math.max(1, work.recipe.getResultItem(npc.level().registryAccess()).getCount());
             work.workstation = findReusableTaskFurnace(
                 work,
                 inputId,
@@ -3159,7 +3255,6 @@ public final class NpcTaskEngine {
         if (work.workstation == null) {
             work.workstation = findClaimableSmeltingWorkstation(work, workstationId);
             if (work.workstation != null) {
-                int outputPerInput = Math.max(1, work.recipe.getResultItem(npc.level().registryAccess()).getCount());
                 work.smeltingWorkstationClaimed = claimTaskFurnace(
                     work, work.workstation, inputId, work.outputItemId, outputPerInput
                 );
@@ -3175,7 +3270,6 @@ public final class NpcTaskEngine {
             if (prepareSmeltingWorkstation(work, workstationId)) return;
             work.workstation = ensureWorkstation(work, workstationId);
             if (work.workstation == null) return;
-            int outputPerInput = Math.max(1, work.recipe.getResultItem(npc.level().registryAccess()).getCount());
             work.smeltingWorkstationClaimed = claimTaskFurnace(
                 work, work.workstation, inputId, work.outputItemId, outputPerInput
             );
@@ -3221,8 +3315,8 @@ public final class NpcTaskEngine {
             releaseSmeltingWorkstation(work, SmeltingWorkstationPolicy.Validation.INPUT_CONFLICT);
             return;
         }
-        if (furnaceInput.isEmpty() && work.loaded < requested) {
-            int batch = Math.min(64, requested - work.loaded);
+        if (furnaceInput.isEmpty() && work.loaded < requiredInputs) {
+            int batch = Math.min(64, requiredInputs - work.loaded);
             ItemStack input;
             if (npc.creativeResources()) input = new ItemStack(item(inputId), batch);
             else input = extract(inputId, batch);
@@ -3275,17 +3369,19 @@ public final class NpcTaskEngine {
     }
 
     private BlockPos findClaimableSmeltingWorkstation(ActiveWork work, String workstationId) {
-        return findBlockAt(position -> {
-            if (work.skippedWorkstationTargets.contains(position)
-                || !id(npc.level().getBlockState(position).getBlock()).equals(workstationId)) return false;
-            BlockEntity blockEntity = npc.level().getBlockEntity(position);
-            if (!(blockEntity instanceof AbstractFurnaceBlockEntity furnace)) return false;
-            return SmeltingWorkstationPolicy.canClaim(
-                furnace.getItem(0).isEmpty(),
-                furnace.getItem(1).isEmpty(),
-                furnace.getItem(2).isEmpty()
-            );
-        }, 16, 5);
+        return findBlockEntityAt(
+            npc.blockPosition(),
+            be -> be instanceof AbstractFurnaceBlockEntity furnace
+                && !work.skippedWorkstationTargets.contains(be.getBlockPos())
+                && id(be.getBlockState().getBlock()).equals(workstationId)
+                && SmeltingWorkstationPolicy.canClaim(
+                    furnace.getItem(0).isEmpty(),
+                    furnace.getItem(1).isEmpty(),
+                    furnace.getItem(2).isEmpty()
+                ),
+            16,
+            5
+        );
     }
 
     private SmeltingWorkstationPolicy.Validation validateSmeltingWorkstation(
@@ -3720,10 +3816,15 @@ public final class NpcTaskEngine {
      * interruption and reload recovery use one execution path.
      */
     private boolean prepareRecipeMaterialAcquisition(ActiveWork work, String outputId, Recipe<?> recipe) {
-        Ingredient missing = firstMissingIngredient(recipe.getIngredients());
+        Ingredient missing = firstMissingIngredientForOutput(recipe.getIngredients(), outputId);
         if (missing == null) return false;
         String materialContextId = materialContextItemId(work, outputId);
-        String ingredientId = selectBuildIngredientItem(materialContextId, missing, List.of());
+        String ingredientId = selectBuildIngredientItem(
+            materialContextId,
+            missing,
+            List.of(),
+            activeGoalExclusions(work, outputId)
+        );
         if (ingredientId.isBlank()) return false;
 
         ItemStack candidate = new ItemStack(item(ingredientId));
@@ -5321,6 +5422,7 @@ public final class NpcTaskEngine {
             work.noWorkTicks = 0;
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            resetRanchAnimalSearchCursor(work);
         }
         if (work.ticks - work.lastSearchTick >= 10) {
             work.lastSearchTick = work.ticks;
@@ -5331,11 +5433,16 @@ public final class NpcTaskEngine {
                 work.gatherPathFailures = 0;
                 return true;
             }
-            if (work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) {
+            if (work.ranchAnimalMoreBatchesPending) {
+                work.noWorkTicks = Math.min(work.noWorkTicks, 30);
+            } else if (work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) {
                 work.gatherSearchRadius = FoodProvisionPolicy.nextSearchRadius(work.gatherSearchRadius);
+                resetRanchAnimalSearchCursor(work);
             }
         }
-        if (++work.noWorkTicks <= 40 || work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) return false;
+        if (work.ranchAnimalMoreBatchesPending
+            || ++work.noWorkTicks <= 40
+            || work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) return false;
         int maxExcursions = Math.min(64, Math.max(1, (int) Math.ceil(requestedRadius / GATHER_EXCURSION_DISTANCE) * 8));
         if (work.gatherExcursions >= maxExcursions) {
             fail(work, "扩大范围后仍没有找到可牵引的成年牲畜", "RANCH_ANIMAL_NOT_FOUND");
@@ -5346,6 +5453,7 @@ public final class NpcTaskEngine {
         work.gatherSearchRadius = 16;
         work.noWorkTicks = 0;
         work.lastSearchTick = -10;
+        resetRanchAnimalSearchCursor(work);
         progress(work, activeProgress(work), "附近没有合适牲畜，正在前往第 " + work.gatherExcursions + " 个搜索区");
         return false;
     }
@@ -5355,16 +5463,41 @@ public final class NpcTaskEngine {
         for (Animal housed : ranchAnimals(work, work.ranchPenCenter, "any")) {
             housedByType.merge(id(housed), 1, Integer::sum);
         }
-        return npc.level().getEntitiesOfClass(
+        List<Animal> candidates = npc.level().getEntitiesOfClass(
             Animal.class,
             npc.getBoundingBox().inflate(radius, 16.0D, radius),
             animal -> isEligibleRanchAnimal(work, animal, animalType)
         ).stream()
-            .filter(animal -> npc.getNavigation().createPath(animal, 0) != null)
-            .min(Comparator
+            .sorted(Comparator
                 .comparingInt((Animal animal) -> housedByType.getOrDefault(id(animal), 0))
                 .thenComparingDouble(npc::distanceToSqr))
-            .orElse(null);
+            .toList();
+        GatherRetryPolicy.CandidateBatch batch = GatherRetryPolicy.nextCandidateBatch(
+            work.ranchAnimalCandidateCursor,
+            candidates.size(),
+            GatherRetryPolicy.MAX_ANIMAL_PATH_CANDIDATES_PER_SEARCH
+        );
+        for (int i = batch.startIndex(); i < batch.endExclusive(); i++) {
+            Animal candidate = candidates.get(i);
+            if (npc.getNavigation().createPath(candidate, 0) != null) {
+                resetRanchAnimalSearchCursor(work);
+                return candidate;
+            }
+        }
+        work.ranchAnimalSearchBatches++;
+        work.ranchAnimalMoreBatchesPending = GatherRetryPolicy.hasMoreAnimalSearchBatches(
+            batch,
+            work.ranchAnimalSearchBatches
+        );
+        work.ranchAnimalCandidateCursor = work.ranchAnimalMoreBatchesPending ? batch.nextCursor() : 0;
+        if (!work.ranchAnimalMoreBatchesPending) work.ranchAnimalSearchBatches = 0;
+        return null;
+    }
+
+    private void resetRanchAnimalSearchCursor(ActiveWork work) {
+        work.ranchAnimalCandidateCursor = 0;
+        work.ranchAnimalSearchBatches = 0;
+        work.ranchAnimalMoreBatchesPending = false;
     }
 
     private Animal resolveRanchAnimalTarget(ActiveWork work, boolean allowNpcLeash) {
@@ -5412,11 +5545,17 @@ public final class NpcTaskEngine {
             work.gatherPathFailures = 0;
             return true;
         }
-        boolean moving = npc.getNavigation().moveTo(animal, speed);
+        boolean inProgress = npc.getNavigation().isInProgress();
+        boolean repathAttempted = !inProgress || work.ticks % 6 == 0;
+        boolean moving = repathAttempted
+            ? npc.getNavigation().moveTo(animal, speed)
+            : true;
         npc.getLookControl().setLookAt(animal, 30.0F, 30.0F);
-        work.gatherPathFailures = moving || npc.getNavigation().isInProgress()
-            ? 0
-            : work.gatherPathFailures + 1;
+        if (repathAttempted) {
+            work.gatherPathFailures = moving || npc.getNavigation().isInProgress()
+                ? 0
+                : work.gatherPathFailures + 1;
+        }
         trackNavigation(work, distance);
         if (RanchPenPolicy.targetPathUnavailable(work.gatherPathFailures, work.stalledTicks)) {
             work.skippedRanchAnimalTargets.add(animal.getUUID());
@@ -5445,6 +5584,8 @@ public final class NpcTaskEngine {
             npc.getNavigation().stop();
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavTarget = null;
+            work.lastNavAttemptTick = -1;
             return true;
         }
         maintainTaskChunkTicket(destination);
@@ -5467,7 +5608,13 @@ public final class NpcTaskEngine {
                 ));
                 npc.setDeltaMovement(0.0D, npc.getDeltaMovement().y, 0.0D);
             }
-        } else navigateTowardBlock(destination, speed);
+        } else if (!npc.getNavigation().isInProgress()
+            || !destination.equals(work.lastNavTarget)
+            || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS) {
+            navigateTowardBlock(destination, speed);
+            work.lastNavTarget = destination.immutable();
+            work.lastNavAttemptTick = work.ticks;
+        }
         npc.getLookControl().setLookAt(Vec3.atCenterOf(destination));
         npc.addExhaustion(0.002F);
         trackNavigation(work, distance);
@@ -6007,6 +6154,7 @@ public final class NpcTaskEngine {
                 work.noWorkTicks = 0;
                 work.stalledTicks = 0;
                 work.lastDistance = -1;
+                resetFoodAnimalSearchCursor(work);
             } else {
                 if (!approachGatherDestination(
                     work,
@@ -6025,6 +6173,7 @@ public final class NpcTaskEngine {
                 work.gatherSearchRadius = 16;
                 work.lastSearchTick = -10;
                 work.noWorkTicks = 0;
+                resetFoodAnimalSearchCursor(work);
             }
         }
 
@@ -6053,13 +6202,19 @@ public final class NpcTaskEngine {
                 work.stalledTicks = 0;
                 work.lastDistance = -1;
                 work.failedActions = 0;
+                resetFoodAnimalSearchCursor(work);
+            } else if (!source.equals("forage") && work.foodAnimalMoreBatchesPending) {
+                work.noWorkTicks = Math.min(work.noWorkTicks, 30);
             } else if (work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) {
                 work.gatherSearchRadius = FoodProvisionPolicy.nextSearchRadius(work.gatherSearchRadius);
+                resetFoodAnimalSearchCursor(work);
             }
         }
 
         if (work.targetBlock != null || work.foodAnimalTargetId != null) return;
-        if (++work.noWorkTicks <= 40 || work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) return;
+        if ((!source.equals("forage") && work.foodAnimalMoreBatchesPending)
+            || ++work.noWorkTicks <= 40
+            || work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) return;
         if (work.gatherExcursions >= FoodProvisionPolicy.MAX_EXCURSIONS) {
             fail(work, "远程搜索后仍没有足够的安全食物来源", "FOOD_SOURCE_NOT_FOUND");
             return;
@@ -6069,6 +6224,7 @@ public final class NpcTaskEngine {
         work.gatherSearchRadius = 16;
         work.noWorkTicks = 0;
         work.lastSearchTick = -10;
+        resetFoodAnimalSearchCursor(work);
         progress(work, activeProgress(work), "附近安全食物不足，正在前往第 " + work.gatherExcursions + " 个远程寻食区");
     }
 
@@ -6344,7 +6500,10 @@ public final class NpcTaskEngine {
         maintainTaskChunkTicket(target.blockPosition());
         double distance = npc.distanceTo(target);
         if (distance > 2.8D) {
-            boolean moving = npc.getNavigation().moveTo(target, 1.2D);
+            boolean inProgress = npc.getNavigation().isInProgress();
+            boolean moving = (!inProgress || work.ticks % 6 == 0)
+                ? npc.getNavigation().moveTo(target, 1.2D)
+                : true;
             npc.getLookControl().setLookAt(target, 30.0F, 30.0F);
             trackNavigation(work, distance);
             if (!moving || work.stalledTicks > 100) {
@@ -6374,12 +6533,24 @@ public final class NpcTaskEngine {
     }
 
     private BlockPos findFoodSourceBlock(int radius, Set<BlockPos> skippedTargets) {
+        Predicate<BlockState> preFilter = state -> state.is(Blocks.MELON)
+            || state.getBlock() instanceof SweetBerryBushBlock
+            || state.getBlock() instanceof CropBlock;
         Predicate<BlockPos> candidate = position -> npc.level().hasChunkAt(position)
             && !skippedTargets.contains(position)
             && isHarvestableFoodSource(position)
             && hasSafeGatherStand(position, GATHER_INTERACTION_REACH);
-        BlockPos nearLevel = findBlockAt(candidate, radius, 8);
-        return nearLevel != null ? nearLevel : findBlockAt(candidate, radius, 24);
+        BlockPos nearLevel = findBlockAtFiltered(
+            npc.blockPosition(),
+            preFilter,
+            candidate,
+            radius,
+            8,
+            -1
+        );
+        return nearLevel != null
+            ? nearLevel
+            : findBlockAtFiltered(npc.blockPosition(), preFilter, candidate, radius, 24, 8);
     }
 
     private boolean isHarvestableFoodSource(BlockPos position) {
@@ -6390,12 +6561,18 @@ public final class NpcTaskEngine {
             return state.getValue(SweetBerryBushBlock.AGE) >= 2;
         }
         if (!(state.getBlock() instanceof CropBlock crop) || !crop.isMaxAge(state)) return false;
+        ensureGatherMemoFresh();
+        Boolean cached = foodSourceCropMemo.get(state);
+        if (cached != null) return cached;
+        boolean safe;
         try {
-            return Block.getDrops(state, level, position, null, npc, bestToolForState(state)).stream()
+            safe = Block.getDrops(state, level, position, null, npc, bestToolForState(state)).stream()
                 .anyMatch(this::isSafeProvisioningFood);
         } catch (RuntimeException ignored) {
-            return false;
+            safe = false;
         }
+        foodSourceCropMemo.put(state, safe);
+        return safe;
     }
 
     private Animal findFoodAnimal(ActiveWork work, double radius) {
@@ -6407,11 +6584,36 @@ public final class NpcTaskEngine {
         );
         boolean survivalFallback = isSurvivalReserveProvision(work)
             && work.gatherExcursions >= 8;
-        return candidates.stream()
+        List<Animal> eligible = candidates.stream()
             .filter(animal -> maySelectFoodAnimal(animal, candidates, survivalFallback))
-            .filter(animal -> npc.getNavigation().createPath(animal, 0) != null)
-            .min(Comparator.comparingDouble(npc::distanceToSqr))
-            .orElse(null);
+            .sorted(Comparator.comparingDouble(npc::distanceToSqr))
+            .toList();
+        GatherRetryPolicy.CandidateBatch batch = GatherRetryPolicy.nextCandidateBatch(
+            work.foodAnimalCandidateCursor,
+            eligible.size(),
+            GatherRetryPolicy.MAX_ANIMAL_PATH_CANDIDATES_PER_SEARCH
+        );
+        for (int i = batch.startIndex(); i < batch.endExclusive(); i++) {
+            Animal candidate = eligible.get(i);
+            if (npc.getNavigation().createPath(candidate, 0) != null) {
+                resetFoodAnimalSearchCursor(work);
+                return candidate;
+            }
+        }
+        work.foodAnimalSearchBatches++;
+        work.foodAnimalMoreBatchesPending = GatherRetryPolicy.hasMoreAnimalSearchBatches(
+            batch,
+            work.foodAnimalSearchBatches
+        );
+        work.foodAnimalCandidateCursor = work.foodAnimalMoreBatchesPending ? batch.nextCursor() : 0;
+        if (!work.foodAnimalMoreBatchesPending) work.foodAnimalSearchBatches = 0;
+        return null;
+    }
+
+    private void resetFoodAnimalSearchCursor(ActiveWork work) {
+        work.foodAnimalCandidateCursor = 0;
+        work.foodAnimalSearchBatches = 0;
+        work.foodAnimalMoreBatchesPending = false;
     }
 
     private Animal resolveFoodAnimalTarget(ActiveWork work) {
@@ -8255,6 +8457,8 @@ public final class NpcTaskEngine {
             npc.getLookControl().setLookAt(target, 30.0F, 30.0F);
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return true;
         }
         double centerDistance = npc.distanceTo(target);
@@ -8270,10 +8474,16 @@ public final class NpcTaskEngine {
             taskStatus(work, "已传送到远处" + label + "附近");
             return false;
         }
-        if (npc.getNavigation().isDone()) {
-            Path path = npc.getNavigation().createPath(target.blockPosition(), 2);
+        BlockPos targetPos = target.blockPosition();
+        if (npc.getNavigation().isDone()
+            && (!targetPos.equals(work.lastNavTarget)
+                || work.lastNavAttemptTick < 0
+                || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS)) {
+            work.lastNavTarget = targetPos.immutable();
+            work.lastNavAttemptTick = work.ticks;
+            Path path = npc.getNavigation().createPath(targetPos, 2);
             if (path != null) npc.getNavigation().moveTo(path, 1.15D);
-            else navigateTowardBlock(target.blockPosition(), 1.15D);
+            else navigateTowardBlock(targetPos, 1.15D);
         }
         npc.addExhaustion(0.002F);
         taskStatus(work, "正在走向" + label + "，距离 " + Math.round(centerDistance) + " 格");
@@ -8336,6 +8546,8 @@ public final class NpcTaskEngine {
         work.stalledTicks = 0;
         work.lastDistance = -1;
         work.failedActions = 0;
+        work.lastNavAttemptTick = -1;
+        work.lastNavTarget = null;
     }
 
     private void clearBuildEntitySearch(ActiveWork work) {
@@ -8375,12 +8587,17 @@ public final class NpcTaskEngine {
         if (active != work) return;
         if (prepareCraftPrerequisite(work, goal.itemId, recipe)) return;
         if (active != work) return;
-        Ingredient missing = firstMissingIngredient(recipe.getIngredients());
+        Ingredient missing = firstMissingIngredientForOutput(recipe.getIngredients(), goal.itemId);
         if (missing != null) {
             List<BuildMaterialPrerequisitePolicy.Requirement> requirements = plan == null
                 ? List.of()
                 : plan.upstreamRequirements();
-            String upstreamId = selectBuildIngredientItem(materialContextId, missing, requirements);
+            String upstreamId = selectBuildIngredientItem(
+                materialContextId,
+                missing,
+                requirements,
+                activeGoalExclusions(work, goal.itemId)
+            );
             if (!upstreamId.isBlank()) {
                 beginBuildMaterialGoal(
                     work,
@@ -8425,7 +8642,8 @@ public final class NpcTaskEngine {
         String inputId = selectBuildIngredientItem(
             goal.materialContextId,
             inputIngredient,
-            policyRequirements
+            policyRequirements,
+            activeGoalExclusions(work, goal.itemId)
         );
         if (inputId.isBlank()) {
             fail(work, "无法确定 " + goal.itemId + " 的安全熔炼原料", "BUILD_MATERIAL_INPUT_UNAVAILABLE");
@@ -9059,6 +9277,16 @@ public final class NpcTaskEngine {
         Ingredient ingredient,
         List<BuildMaterialPrerequisitePolicy.Requirement> policyRequirements
     ) {
+        return selectBuildIngredientItem(materialItemId, ingredient, policyRequirements, Set.of());
+    }
+
+    private String selectBuildIngredientItem(
+        String materialItemId,
+        Ingredient ingredient,
+        List<BuildMaterialPrerequisitePolicy.Requirement> policyRequirements,
+        Set<String> excludedItemIds
+    ) {
+        Set<String> excluded = excludedItemIds == null ? Set.of() : excludedItemIds;
         List<String> acceptedItemIds = Arrays.stream(ingredient.getItems())
             .map(this::itemId)
             .filter(candidateId -> !candidateId.equals("minecraft:air"))
@@ -9066,6 +9294,7 @@ public final class NpcTaskEngine {
             .toList();
         for (ItemStack candidate : ingredient.getItems()) {
             String candidateId = itemId(candidate);
+            if (excluded.contains(candidateId)) continue;
             if (BuildMaterialPrerequisitePolicy.ingredientPreservesWoodFamily(
                 materialItemId,
                 candidateId,
@@ -9075,6 +9304,7 @@ public final class NpcTaskEngine {
         for (BuildMaterialPrerequisitePolicy.Requirement requirement : policyRequirements) {
             String candidateId = concreteBuildMaterialId(requirement.selector());
             if (!candidateId.isBlank()
+                && !excluded.contains(candidateId)
                 && BuildMaterialPrerequisitePolicy.ingredientPreservesWoodFamily(
                     materialItemId,
                     candidateId,
@@ -9084,6 +9314,7 @@ public final class NpcTaskEngine {
         }
         for (ItemStack candidate : ingredient.getItems()) {
             String candidateId = itemId(candidate);
+            if (excluded.contains(candidateId)) continue;
             if (!BuildMaterialPrerequisitePolicy.ingredientPreservesWoodFamily(
                 materialItemId,
                 candidateId,
@@ -9336,6 +9567,8 @@ public final class NpcTaskEngine {
             npc.getLookControl().setLookAt(Vec3.atCenterOf(target));
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return true;
         }
         if (teleportNearTaskTargetWhenAllowed(work, target, distance, "距离过远，已传送到任务目标附近", false)) return false;
@@ -9346,8 +9579,16 @@ public final class NpcTaskEngine {
             work.stalledTicks,
             work.ticks
         )) {
-            if (work.stalledTicks > 0) npc.getNavigation().stop();
-            navigateTowardBlock(target, speed);
+            if (navigationInProgress
+                || work.lastNavTarget == null
+                || !work.lastNavTarget.equals(target)
+                || work.lastNavAttemptTick < 0
+                || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS) {
+                if (work.stalledTicks > 0) npc.getNavigation().stop();
+                work.lastNavTarget = target.immutable();
+                work.lastNavAttemptTick = work.ticks;
+                navigateTowardBlock(target, speed);
+            }
         }
         npc.addExhaustion(0.002F);
         taskStatus(work, "正在接近任务目标，距离 " + Math.round(distance) + " 格");
@@ -9372,15 +9613,36 @@ public final class NpcTaskEngine {
             npc.getLookControl().setLookAt(Vec3.atCenterOf(target));
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return true;
         }
         if (teleportNearTaskTargetWhenAllowed(work, target, distance, "距离过远，已传送到任务目标附近", false)) return false;
-        navigateTowardBlock(target, speed);
+        Path currentPath = npc.getNavigation().getPath();
+        boolean navigationInProgress = !npc.getNavigation().isDone() && currentPath != null;
+        if (GatherRetryPolicy.shouldRepathDestination(
+            navigationInProgress,
+            work.stalledTicks,
+            work.ticks
+        )) {
+            if (navigationInProgress
+                || work.lastNavTarget == null
+                || !work.lastNavTarget.equals(target)
+                || work.lastNavAttemptTick < 0
+                || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS) {
+                if (work.stalledTicks > 0) npc.getNavigation().stop();
+                work.lastNavTarget = target.immutable();
+                work.lastNavAttemptTick = work.ticks;
+                navigateTowardBlock(target, speed);
+            }
+        }
         npc.addExhaustion(0.002F);
         taskStatus(work, "正在前往资源搜索区，距离 " + Math.round(distance) + " 格");
         trackNavigation(work, distance);
         if (work.stalledTicks > 200) {
             npc.getNavigation().stop();
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             if (work.gatherExcursions >= GATHER_MAX_EXCURSIONS) {
                 fail(work, exhaustedMessage, exhaustedCode);
             } else {
@@ -9458,19 +9720,21 @@ public final class NpcTaskEngine {
         int horizontalRadius = GatherNavigationPolicy.horizontalCandidateRadius(effectiveReach);
         int minY = GatherNavigationPolicy.minimumStandOffset(effectiveReach, npcEyeHeight());
         int maxY = GatherNavigationPolicy.maximumStandOffset(effectiveReach, npcEyeHeight());
+        BlockPos.MutableBlockPos candidatePos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
         for (int dy = minY; dy <= maxY; dy++) {
             for (int dx = -horizontalRadius; dx <= horizontalRadius; dx++) {
                 for (int dz = -horizontalRadius; dz <= horizontalRadius; dz++) {
                     if (!GatherNavigationPolicy.allowsStandOffset(dx, dy, dz)) continue;
-                    BlockPos candidate = target.offset(dx, dy, dz);
-                    if (gatherInteractionDistanceFromStand(candidate, target) > effectiveReach) continue;
-                    if (!isSafeGatherStand(candidate) || !GatherNavigationPolicy.canInteractWithTarget(
+                    candidatePos.set(target.getX() + dx, target.getY() + dy, target.getZ() + dz);
+                    if (gatherInteractionDistanceFromStand(candidatePos, target) > effectiveReach) continue;
+                    if (!isSafeGatherStand(candidatePos, scratch) || !GatherNavigationPolicy.canInteractWithTarget(
                         true,
-                        hasGatherLineOfSight(gatherEyePositionFromStand(candidate), target),
+                        hasGatherLineOfSight(gatherEyePositionFromStand(candidatePos), target),
                         work.gatherTreeCluster,
                         work.gatherClusterReached
                     )) continue;
-                    candidates.add(candidate.immutable());
+                    candidates.add(candidatePos.immutable());
                 }
             }
         }
@@ -9485,7 +9749,11 @@ public final class NpcTaskEngine {
         int candidateCount = candidates.size();
         int attemptCount = GatherRetryPolicy.candidateAttemptCount(candidateCount);
         int cursor = GatherRetryPolicy.normalizedCandidateCursor(work.gatherStandPathCursor, candidateCount);
+        long deadline = System.nanoTime() + 4_000_000L;
+        int executedAttempts = 0;
         for (int attempt = 0; attempt < attemptCount; attempt++) {
+            if (attempt >= 2 && System.nanoTime() > deadline) break;
+            executedAttempts++;
             BlockPos candidate = candidates.get((cursor + attempt) % candidateCount);
             Path path = npc.getNavigation().createPath(candidate, 0);
             if (path != null && pathGetsWithinGatherReach(path, target, effectiveReach)) {
@@ -9493,7 +9761,7 @@ public final class NpcTaskEngine {
                 return path;
             }
         }
-        work.gatherStandPathCursor = GatherRetryPolicy.nextCandidateCursor(cursor, attemptCount, candidateCount);
+        work.gatherStandPathCursor = GatherRetryPolicy.nextCandidateCursor(cursor, executedAttempts, candidateCount);
         return null;
     }
 
@@ -9589,33 +9857,81 @@ public final class NpcTaskEngine {
     }
 
     private boolean isSafeGatherStand(BlockPos candidate) {
-        BlockState floor = npc.level().getBlockState(candidate.below());
-        BlockState feet = npc.level().getBlockState(candidate);
-        BlockState head = npc.level().getBlockState(candidate.above());
-        return (floor.isSolidRender(npc.level(), candidate.below()) || floor.getBlock() instanceof FarmBlock)
-            && feet.getCollisionShape(npc.level(), candidate).isEmpty()
-            && head.getCollisionShape(npc.level(), candidate.above()).isEmpty()
-            && npc.level().getFluidState(candidate).isEmpty()
-            && npc.level().getFluidState(candidate.above()).isEmpty();
+        return isSafeGatherStand(candidate, new BlockPos.MutableBlockPos());
+    }
+
+    private boolean isSafeGatherStand(BlockPos candidate, BlockPos.MutableBlockPos scratch) {
+        Level level = npc.level();
+        int x = candidate.getX();
+        int y = candidate.getY();
+        int z = candidate.getZ();
+        if (!level.hasChunkAt(candidate)) return false;
+        BlockState feet = level.getBlockState(candidate);
+        if (!feet.isAir() && !feet.getCollisionShape(level, candidate).isEmpty()) return false;
+        scratch.set(x, y + 1, z);
+        BlockState head = level.getBlockState(scratch);
+        if (!head.isAir() && !head.getCollisionShape(level, scratch).isEmpty()) return false;
+        scratch.set(x, y - 1, z);
+        BlockState floor = level.getBlockState(scratch);
+        if (!floor.isSolidRender(level, scratch) && !(floor.getBlock() instanceof FarmBlock)) return false;
+        if (!feet.isAir() && !level.getFluidState(candidate).isEmpty()) return false;
+        if (!head.isAir()) {
+            scratch.set(x, y + 1, z);
+            if (!level.getFluidState(scratch).isEmpty()) return false;
+        }
+        return true;
     }
 
     private boolean hasSafeGatherStand(BlockPos target, double reach) {
+        BlockPos.MutableBlockPos candidate = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos scratch = new BlockPos.MutableBlockPos();
+        if (!hasExposedOutlineFace(npc.level(), target, scratch)) return false;
         double effectiveReach = GatherNavigationPolicy.effectiveReach(reach, GATHER_INTERACTION_REACH);
         int horizontalRadius = GatherNavigationPolicy.horizontalCandidateRadius(effectiveReach);
         int minY = GatherNavigationPolicy.minimumStandOffset(effectiveReach, npcEyeHeight());
         int maxY = GatherNavigationPolicy.maximumStandOffset(effectiveReach, npcEyeHeight());
-        for (int dy = minY; dy <= maxY; dy++) {
-            for (int dx = -horizontalRadius; dx <= horizontalRadius; dx++) {
-                for (int dz = -horizontalRadius; dz <= horizontalRadius; dz++) {
-                    if (!GatherNavigationPolicy.allowsStandOffset(dx, dy, dz)) continue;
-                    BlockPos candidate = target.offset(dx, dy, dz);
-                    if (gatherInteractionDistanceFromStand(candidate, target) <= effectiveReach
-                        && isSafeGatherStand(candidate)
-                        && hasGatherLineOfSight(gatherEyePositionFromStand(candidate), target)) return true;
-                }
+        int[][] offsets = standOffsets(horizontalRadius, minY, maxY);
+        int tx = target.getX();
+        int ty = target.getY();
+        int tz = target.getZ();
+        for (int[] offset : offsets) {
+            candidate.set(tx + offset[0], ty + offset[1], tz + offset[2]);
+            if (gatherInteractionDistanceFromStand(candidate, target) <= effectiveReach
+                && isSafeGatherStand(candidate, scratch)
+                && hasGatherLineOfSight(gatherEyePositionFromStand(candidate), target)) {
+                return true;
             }
         }
         return false;
+    }
+
+    private static boolean hasExposedOutlineFace(Level level, BlockPos target, BlockPos.MutableBlockPos scratch) {
+        for (Direction direction : Direction.values()) {
+            scratch.setWithOffset(target, direction);
+            if (!level.hasChunkAt(scratch)) return true;
+            BlockState neighbor = level.getBlockState(scratch);
+            if (neighbor.isAir() || !Block.isShapeFullBlock(neighbor.getShape(level, scratch))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int[][] standOffsets(int horizontalRadius, int minY, int maxY) {
+        String key = horizontalRadius + ":" + minY + ":" + maxY;
+        return STAND_OFFSET_CACHE.computeIfAbsent(key, ignored -> {
+            List<int[]> offsets = new ArrayList<>();
+            for (int dy = minY; dy <= maxY; dy++) {
+                for (int dx = -horizontalRadius; dx <= horizontalRadius; dx++) {
+                    for (int dz = -horizontalRadius; dz <= horizontalRadius; dz++) {
+                        if (!GatherNavigationPolicy.allowsStandOffset(dx, dy, dz)) continue;
+                        offsets.add(new int[]{ dx, dy, dz });
+                    }
+                }
+            }
+            offsets.sort(Comparator.comparingInt(o -> o[0] * o[0] + o[1] * o[1] + o[2] * o[2]));
+            return offsets.toArray(int[][]::new);
+        });
     }
 
     private BlockPos safeTaskPositionNear(ServerLevel level, BlockPos target) {
@@ -9772,6 +10088,8 @@ public final class NpcTaskEngine {
             npc.getLookControl().setLookAt(target, 30.0F, 30.0F);
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return true;
         }
 
@@ -9789,6 +10107,8 @@ public final class NpcTaskEngine {
                 : "交付路线受阻，已传送到玩家附近继续交付");
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return false;
         }
 
@@ -9807,7 +10127,19 @@ public final class NpcTaskEngine {
         }
 
         stopAerialFollow();
-        navigateTowardPlayer(target, speed);
+        BlockPos targetPos = target.blockPosition();
+        boolean inProgress = npc.getNavigation().isInProgress();
+        boolean targetMoved = work.lastNavTarget == null || work.lastNavTarget.distSqr(targetPos) > 4.0D;
+        if (!inProgress || targetMoved || work.ticks % 6 == 0) {
+            if (inProgress
+                || !targetPos.equals(work.lastNavTarget)
+                || work.lastNavAttemptTick < 0
+                || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS) {
+                work.lastNavTarget = targetPos.immutable();
+                work.lastNavAttemptTick = work.ticks;
+                navigateTowardPlayer(target, speed);
+            }
+        }
         npc.addExhaustion(0.002F);
         taskStatus(work, "正在接近 " + target.getGameProfile().getName() + " 交付物品，距离 " + Math.round(distance) + " 格");
         trackNavigation(work, distance);
@@ -9822,6 +10154,8 @@ public final class NpcTaskEngine {
             npc.setStatus("交付路线受阻，已传送到玩家附近继续交付");
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return false;
         }
         if (work.stalledTicks > 200) fail(work, "无法寻路到目标玩家", "PATH_NOT_FOUND");
@@ -9863,6 +10197,8 @@ public final class NpcTaskEngine {
             npc.getLookControl().setLookAt(Vec3.atCenterOf(target));
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return true;
         }
 
@@ -9873,10 +10209,25 @@ public final class NpcTaskEngine {
         }
 
         if (distance > 32.0D) {
-            navigateTowardBlock(target, speed);
+            boolean inProgress = npc.getNavigation().isInProgress();
+            if (!inProgress || work.ticks % GatherRetryPolicy.REPATH_INTERVAL_TICKS == 0 || !target.equals(work.lastNavTarget)) {
+                if (inProgress
+                    || !target.equals(work.lastNavTarget)
+                    || work.lastNavAttemptTick < 0
+                    || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS) {
+                    work.lastNavTarget = target.immutable();
+                    work.lastNavAttemptTick = work.ticks;
+                    navigateTowardBlock(target, speed);
+                }
+            }
         } else {
             Path path = npc.getNavigation().getPath();
-            if (path == null || npc.getNavigation().isDone() || work.lastDistance < 0.0D) {
+            if ((path == null || npc.getNavigation().isDone() || work.lastDistance < 0.0D)
+                && (!target.equals(work.lastNavTarget)
+                    || work.lastNavAttemptTick < 0
+                    || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS)) {
+                work.lastNavTarget = target.immutable();
+                work.lastNavAttemptTick = work.ticks;
                 Path candidate = npc.getNavigation().createPath(target, 2);
                 if (pathGetsWithinWorkstationReach(candidate, target, reach)) {
                     npc.getNavigation().moveTo(candidate, speed);
@@ -9982,14 +10333,15 @@ public final class NpcTaskEngine {
     private Path findBuildStandPath(ActiveWork work, BlockPos target, double reach) {
         List<BlockPos> candidates = new ArrayList<>();
         int horizontalRadius = GatherNavigationPolicy.horizontalCandidateRadius(reach);
+        BlockPos.MutableBlockPos candidatePos = new BlockPos.MutableBlockPos();
         for (int dy = GatherNavigationPolicy.MIN_VERTICAL_OFFSET; dy <= GatherNavigationPolicy.MAX_VERTICAL_OFFSET; dy++) {
             for (int dx = -horizontalRadius; dx <= horizontalRadius; dx++) {
                 for (int dz = -horizontalRadius; dz <= horizontalRadius; dz++) {
                     if (!GatherNavigationPolicy.allowsStandOffset(dx, dy, dz)) continue;
-                    BlockPos candidate = target.offset(dx, dy, dz);
-                    if (gatherInteractionDistanceFromStand(candidate, target) > reach) continue;
-                    if (!isSafeGatherStand(candidate)) continue;
-                    candidates.add(candidate.immutable());
+                    candidatePos.set(target.getX() + dx, target.getY() + dy, target.getZ() + dz);
+                    if (gatherInteractionDistanceFromStand(candidatePos, target) > reach) continue;
+                    if (!isSafeGatherStand(candidatePos)) continue;
+                    candidates.add(candidatePos.immutable());
                 }
             }
         }
@@ -9999,7 +10351,11 @@ public final class NpcTaskEngine {
         int candidateCount = candidates.size();
         int attemptCount = BuildNavigationPolicy.candidateAttemptCount(candidateCount);
         int cursor = BuildNavigationPolicy.normalizedCandidateCursor(work.buildStandPathCursor, candidateCount);
+        long deadline = System.nanoTime() + 4_000_000L;
+        int executedAttempts = 0;
         for (int attempt = 0; attempt < attemptCount; attempt++) {
+            if (attempt >= 2 && System.nanoTime() > deadline) break;
+            executedAttempts++;
             BlockPos candidate = candidates.get((cursor + attempt) % candidateCount);
             Path path = npc.getNavigation().createPath(candidate, 0);
             if (path != null && pathGetsWithinGatherReach(path, target, reach)) {
@@ -10013,7 +10369,7 @@ public final class NpcTaskEngine {
         }
         work.buildStandPathCursor = BuildNavigationPolicy.nextCandidateCursor(
             cursor,
-            attemptCount,
+            executedAttempts,
             candidateCount
         );
         return null;
@@ -10062,10 +10418,9 @@ public final class NpcTaskEngine {
         double step = Math.min(24.0, horizontal);
         int x = (int) Math.floor(npc.getX() + offset.x / horizontal * step);
         int z = (int) Math.floor(npc.getZ() + offset.z / horizontal * step);
-        ChunkPos chunk = new ChunkPos(x >> 4, z >> 4);
-        level.getChunkSource().addRegionTicket(TASK_CHUNK_TICKET, chunk, 2, npc.getUUID());
-        level.getChunk(chunk.x, chunk.z);
-        int y = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+        int y = ensureStepChunkLoaded(level, x, z)
+            ? level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z)
+            : npc.blockPosition().getY();
         return npc.getNavigation().moveTo(x + 0.5, y, z + 0.5, speed);
     }
 
@@ -10336,6 +10691,17 @@ public final class NpcTaskEngine {
         String outputItemId,
         int requiredFreeSlots
     ) {
+        int boundedRequiredFreeSlots = Math.max(
+            0,
+            Math.min(WayfellowNpcEntity.BACKPACK_SIZE, requiredFreeSlots)
+        );
+        int occupiedSlots = 0;
+        for (int slot = 0; slot < WayfellowNpcEntity.BACKPACK_SIZE; slot++) {
+            if (!npc.inventory().getStackInSlot(slot).isEmpty()) occupiedSlots++;
+        }
+        if ((WayfellowNpcEntity.BACKPACK_SIZE - occupiedSlots) >= boundedRequiredFreeSlots) {
+            return false;
+        }
         List<MiningInventoryCleanupPolicy.InventorySlot> inventory = new ArrayList<>();
         for (int slot = 0; slot < WayfellowNpcEntity.BACKPACK_SIZE; slot++) {
             ItemStack stack = npc.inventory().getStackInSlot(slot);
@@ -10419,25 +10785,25 @@ public final class NpcTaskEngine {
     private boolean tickDeepMiningPreflight(ActiveWork work, String itemId) {
         if (npc.creativeResources()) return false;
         int requiredLadders = DeepMiningPolicy.requiredLadders(itemId, npc.blockPosition().getY());
-        if (inventoryCount("minecraft:ladder") < requiredLadders) {
-            beginBuildMaterialGoal(
+        if (inventoryCount("minecraft:ladder") < requiredLadders
+            && requestDeepMiningSupplyGoal(
                 work,
                 "minecraft:ladder",
                 "minecraft:ladder",
                 requiredLadders,
                 "下矿前先准备 " + requiredLadders + " 个梯子"
-            );
+            )) {
             return true;
         }
         int requiredTorches = DeepMiningPolicy.requiredTorches(itemId);
-        if (inventoryCount("minecraft:torch") < requiredTorches) {
-            beginBuildMaterialGoal(
+        if (inventoryCount("minecraft:torch") < requiredTorches
+            && requestDeepMiningSupplyGoal(
                 work,
                 "minecraft:torch",
                 "minecraft:torch",
                 requiredTorches,
                 "下矿前先准备 " + requiredTorches + " 个火把"
-            );
+            )) {
             return true;
         }
         String pickaxeId = DeepMiningPolicy.requiredPickaxe(itemId);
@@ -10445,25 +10811,58 @@ public final class NpcTaskEngine {
         if (!pickaxeId.isBlank() && usable < DeepMiningPolicy.REQUIRED_IRON_PICKAXES) {
             if (tickMiningInventoryCleanup(work, findCraftRecipe(pickaxeId), pickaxeId)) return true;
             int target = inventoryCount(pickaxeId) + DeepMiningPolicy.REQUIRED_IRON_PICKAXES - usable;
-            beginBuildMaterialGoal(
+            if (requestDeepMiningSupplyGoal(
                 work,
                 pickaxeId,
                 pickaxeId,
                 target,
                 "下矿前先准备主用和备用镐：" + pickaxeId
-            );
-            return true;
+            )) {
+                return true;
+            }
         }
         int logCount = inventoryCount("#minecraft:logs");
-        if (DeepMiningPolicy.logReserveNeedsRefresh(npc.creativeResources(), logCount)) {
-            beginBuildMaterialGoal(
+        if (DeepMiningPolicy.logReserveNeedsRefresh(npc.creativeResources(), logCount)
+            && requestDeepMiningSupplyGoal(
                 work,
                 "minecraft:oak_log",
                 "#minecraft:logs",
                 DeepMiningPolicy.REQUIRED_LOG_RESERVE,
                 "下矿前先补满一组备用原木"
-            );
+            )) {
             return true;
+        }
+        return false;
+    }
+
+    private boolean requestDeepMiningSupplyGoal(
+        ActiveWork work,
+        String itemId,
+        String selector,
+        int targetCount,
+        String message
+    ) {
+        List<String> activeSelectors = new ArrayList<>(work.buildMaterialGoals.size());
+        for (BuildMaterialGoal existing : work.buildMaterialGoals) {
+            activeSelectors.add(existing.selector);
+        }
+        DeepMiningPolicy.PreflightGoalAction action = DeepMiningPolicy.preflightGoalAction(activeSelectors, selector);
+        switch (action) {
+            case REUSE_HEAD -> {
+                BuildMaterialGoal head = work.buildMaterialGoals.peekFirst();
+                if (head != null) {
+                    head.targetCount = Math.max(head.targetCount, targetCount);
+                    work.buildLastProgressTick = work.ticks;
+                }
+                return !hasCraftGatherPrerequisite(work);
+            }
+            case SKIP_ANCESTOR -> {
+                return false;
+            }
+            case QUEUE_NEW -> {
+                beginBuildMaterialGoal(work, itemId, selector, targetCount, message);
+                return true;
+            }
         }
         return false;
     }
@@ -10851,23 +11250,33 @@ public final class NpcTaskEngine {
         if (work.deepMiningCaveTarget != null) {
             double distance = npc.position().distanceTo(Vec3.atBottomCenterOf(work.deepMiningCaveTarget));
             if (distance <= 1.25D) {
+                work.lastNavTarget = null;
+                work.lastNavAttemptTick = -1;
                 work.deepMiningEntrance = work.deepMiningCaveTarget.immutable();
                 work.deepMiningLastSafeStand = work.deepMiningEntrance;
                 beginDeepMiningDescent(work, "已进入附近的安全洞穴，继续向目标层开阶梯");
                 return;
             }
-            npc.getNavigation().moveTo(
-                work.deepMiningCaveTarget.getX() + 0.5D,
-                work.deepMiningCaveTarget.getY(),
-                work.deepMiningCaveTarget.getZ() + 0.5D,
-                1.05D
-            );
+            if (npc.getNavigation().isDone()
+                || work.ticks % 8 == 0
+                || !work.deepMiningCaveTarget.equals(work.lastNavTarget)) {
+                work.lastNavTarget = work.deepMiningCaveTarget.immutable();
+                work.lastNavAttemptTick = work.ticks;
+                npc.getNavigation().moveTo(
+                    work.deepMiningCaveTarget.getX() + 0.5D,
+                    work.deepMiningCaveTarget.getY(),
+                    work.deepMiningCaveTarget.getZ() + 0.5D,
+                    1.05D
+                );
+            }
             if (work.ticks - work.deepMiningPhaseStartedTick <= 20 * 10) {
                 if (work.ticks % 40 == 0) npc.setStatus("正在走向可见的安全洞穴入口");
                 return;
             }
         }
         work.deepMiningCaveTarget = null;
+        work.lastNavTarget = null;
+        work.lastNavAttemptTick = -1;
         npc.getNavigation().stop();
         BlockPos directEntry = npc.blockPosition().immutable();
         Direction directDirection = chooseDeepMiningDirection(directEntry, work.deepMiningDirection);
@@ -11329,6 +11738,8 @@ public final class NpcTaskEngine {
             || DeepMiningPolicy.reachedStand(npc.position(), origin)
             || distance <= 0.75D) {
             npc.getNavigation().stop();
+            work.lastNavTarget = null;
+            work.lastNavAttemptTick = -1;
             work.deepMiningLastSafeStand = origin.immutable();
             work.deepMiningBranchIndex++;
             work.deepMiningBranchProgress = 0;
@@ -11339,7 +11750,13 @@ public final class NpcTaskEngine {
                 "已返回主矿道，开始第 " + (work.deepMiningBranchIndex + 1) + " 条分支");
             return;
         }
-        npc.getNavigation().moveTo(originPoint.x, originPoint.y, originPoint.z, 1.05D);
+        if (npc.getNavigation().isDone()
+            || work.ticks % 8 == 0
+            || !origin.equals(work.lastNavTarget)) {
+            work.lastNavTarget = origin.immutable();
+            work.lastNavAttemptTick = work.ticks;
+            npc.getNavigation().moveTo(originPoint.x, originPoint.y, originPoint.z, 1.05D);
+        }
         if (work.ticks % 40 == 0) npc.setStatus("正在沿已开掘矿道返回主矿道");
     }
 
@@ -11437,6 +11854,8 @@ public final class NpcTaskEngine {
             npc.getNavigation().stop();
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavTarget = null;
+            work.lastNavAttemptTick = -1;
             return true;
         }
         // Vanilla mob navigation can refuse a newly opened one-block descent
@@ -11455,6 +11874,8 @@ public final class NpcTaskEngine {
                     npc.getNavigation().stop();
                     work.stalledTicks = 0;
                     work.lastDistance = -1;
+                    work.lastNavTarget = null;
+                    work.lastNavAttemptTick = -1;
                     return true;
                 }
             }
@@ -11478,17 +11899,25 @@ public final class NpcTaskEngine {
                         && isSafeGatherStand(desiredStand)) {
                         work.stalledTicks = 0;
                         work.lastDistance = -1;
+                        work.lastNavTarget = null;
+                        work.lastNavAttemptTick = -1;
                         return true;
                     }
                 }
             }
         }
-        npc.getNavigation().moveTo(
-            desiredStand.getX() + 0.5D,
-            desiredStand.getY(),
-            desiredStand.getZ() + 0.5D,
-            1.0D
-        );
+        if (npc.getNavigation().isDone()
+            || work.ticks % 8 == 0
+            || !desiredStand.equals(work.lastNavTarget)) {
+            work.lastNavTarget = desiredStand.immutable();
+            work.lastNavAttemptTick = work.ticks;
+            npc.getNavigation().moveTo(
+                desiredStand.getX() + 0.5D,
+                desiredStand.getY(),
+                desiredStand.getZ() + 0.5D,
+                1.0D
+            );
+        }
         if (distance + 0.05D < work.lastDistance || work.lastDistance < 0.0D) {
             work.lastDistance = distance;
             work.stalledTicks = 0;
@@ -11511,10 +11940,16 @@ public final class NpcTaskEngine {
         if (!isCurrentDeepMiningResourceValid(work, selector)) {
             work.targetBlock = pollGatherTarget(work, selector);
             if (work.targetBlock == null) {
-                BlockPos exposed = findExposedGatherBlock(selector, 8, 5, work.skippedGatherTargets);
-                if (exposed != null) {
-                    enqueueConnectedResources(work, exposed, selector);
-                    work.targetBlock = pollGatherTarget(work, selector);
+                BlockPos currentPos = npc.blockPosition();
+                if (!currentPos.equals(work.lastDeepMiningScanPos)
+                    || work.ticks - work.lastDeepMiningScanTick >= 5) {
+                    work.lastDeepMiningScanPos = currentPos.immutable();
+                    work.lastDeepMiningScanTick = work.ticks;
+                    BlockPos exposed = findExposedGatherBlock(selector, 8, 5, work.skippedGatherTargets);
+                    if (exposed != null) {
+                        enqueueConnectedResources(work, exposed, selector);
+                        work.targetBlock = pollGatherTarget(work, selector);
+                    }
                 }
             }
             if (work.targetBlock == null) {
@@ -11554,6 +11989,7 @@ public final class NpcTaskEngine {
             work.lastDistance = -1.0D;
             work.lastGatherPathAttemptTick = -1;
             work.gatherStandPathCursor = 0;
+            work.lastDeepMiningScanPos = null;
             progress(work, activeProgress(work), "矿脉目标 " + unreachable.toShortString()
                 + " 在 15 秒内没有可达交互站位，已记住并继续当前矿道");
             return true;
@@ -11565,6 +12001,7 @@ public final class NpcTaskEngine {
             work.targetBlock = null;
             work.deepMiningResourceTimedTarget = null;
             work.deepMiningResourceTargetStartedTick = 0;
+            work.lastDeepMiningScanPos = null;
             return true;
         }
         if (!npc.creativeResources() && state.requiresCorrectToolForDrops() && !hasUsableToolFor(state)) {
@@ -11584,6 +12021,7 @@ public final class NpcTaskEngine {
                 work.deepMiningResourceTimedTarget = null;
                 work.deepMiningResourceTargetStartedTick = 0;
                 work.failedActions = 0;
+                work.lastDeepMiningScanPos = null;
             }
             return true;
         }
@@ -11596,6 +12034,8 @@ public final class NpcTaskEngine {
         work.deepMiningResourceTargetStartedTick = 0;
         work.deepMiningResourceChaseStartedTick = 0;
         work.failedActions = 0;
+        work.lastDeepMiningScanPos = null;
+        work.lastDeepMiningScanTick = -100;
         npc.addExhaustion(0.08F);
         if (prerequisite) {
             int acquired = GatherProgressPolicy.afterBreak(work.craftGatherCompleted, before, inventoryCount(itemId));
@@ -11629,11 +12069,19 @@ public final class NpcTaskEngine {
         int verticalRadius,
         Set<BlockPos> skippedTargets
     ) {
-        return findBlockAt(position -> npc.level().hasChunkAt(position)
-            && !skippedTargets.contains(position)
-            && isSafeGatherSeed(position, selector)
-            && hasExposedMiningFace(position)
-            && hasSafeGatherStand(position, GATHER_INTERACTION_REACH), radius, verticalRadius);
+        ensureGatherMemoFresh();
+        return findBlockAtFiltered(
+            npc.blockPosition(),
+            state -> matchesGatherStateInScan(state, selector),
+            position -> npc.level().hasChunkAt(position)
+                && !skippedTargets.contains(position)
+                && isSafeGatherSeed(position, selector)
+                && hasExposedMiningFace(position)
+                && hasSafeGatherStand(position, GATHER_INTERACTION_REACH),
+            radius,
+            verticalRadius,
+            -1
+        );
     }
 
     private boolean hasExposedMiningFace(BlockPos position) {
@@ -11857,14 +12305,30 @@ public final class NpcTaskEngine {
         int verticalRadius,
         Set<BlockPos> skippedTargets
     ) {
+        ensureGatherMemoFresh();
+        Predicate<BlockState> statePreFilter = state -> matchesGatherStateInScan(state, selector);
         Predicate<BlockPos> candidate = position -> npc.level().hasChunkAt(position)
             && !skippedTargets.contains(position)
             && isSafeGatherSeed(position, selector)
             && hasSafeGatherStand(position, GATHER_INTERACTION_REACH);
         int preferredVerticalRadius = GatherSearchPolicy.preferredVerticalRadius(verticalRadius);
-        BlockPos nearLevel = findBlockAt(candidate, radius, preferredVerticalRadius);
+        BlockPos nearLevel = findBlockAtFiltered(
+            npc.blockPosition(),
+            statePreFilter,
+            candidate,
+            radius,
+            preferredVerticalRadius,
+            -1
+        );
         if (nearLevel != null || preferredVerticalRadius == verticalRadius) return nearLevel;
-        return findBlockAt(candidate, radius, verticalRadius);
+        return findBlockAtFiltered(
+            npc.blockPosition(),
+            statePreFilter,
+            candidate,
+            radius,
+            verticalRadius,
+            preferredVerticalRadius
+        );
     }
 
     private boolean isCurrentGatherTargetValid(ActiveWork work, ResourceSelector selector) {
@@ -12125,36 +12589,90 @@ public final class NpcTaskEngine {
     }
 
     private static final int GATHER_SEED_MEMO_LIMIT = 4096;
-    private final java.util.Map<String, java.util.Map<BlockState, Boolean>> gatherSeedMemo = new java.util.HashMap<>();
+    private final Map<String, Map<BlockState, Boolean>> gatherSeedMemo = new HashMap<>();
 
-    /**
-     * Scan-path guard for gather searches: rolling a block's loot table per
-     * candidate position is extremely expensive in modded packs (deep loot
-     * predicate stacks, enchantment predicate component maps), so cache the
-     * outcome per (requested selector + tool, BlockState). Position values do
-     * not matter because GatherCandidatePolicy/bestGatherToolForState depend
-     * only on the state and selector; the cache is cleared at every
-     * findBlockAt invocation.
-     */
-    private boolean matchesGatherBlockCached(BlockPos position, ResourceSelector selector, ItemStack tool) {
-        BlockState state = npc.level().getBlockState(position);
-        if (state.isAir()) return false;
-        String selectorKey = (selector.parsed.tag() ? "#" : "") + selector.parsed.resourceId()
-            + "|" + (tool == null ? "-" : itemId(tool));
-        java.util.Map<BlockState, Boolean> byState = gatherSeedMemo.computeIfAbsent(
-            selectorKey,
-            key -> new java.util.HashMap<>()
+    private int currentToolsSignature() {
+        int hash = 17;
+        for (int slot = 0; slot < WayfellowNpcEntity.INVENTORY_SIZE; slot++) {
+            ItemStack stack = npc.inventory().getStackInSlot(slot);
+            if (stack.isEmpty()) {
+                hash = 31 * hash;
+                continue;
+            }
+            hash = 31 * hash + System.identityHashCode(stack.getItem());
+            boolean brokenTool = stack.isDamageableItem() && stack.getDamageValue() >= stack.getMaxDamage() - 1;
+            hash = 31 * hash + (brokenTool ? 1 : 0);
+            if (stack.isEnchanted()) {
+                hash = 31 * hash + stack.getTagEnchantments().hashCode();
+            }
+        }
+        return hash;
+    }
+
+    private void ensureGatherMemoFresh() {
+        int toolsSig = currentToolsSignature();
+        boolean creative = npc.creativeResources();
+        RecipeManager manager = npc.level().getRecipeManager();
+        if (toolsSig != gatherMemoToolsSignature
+            || creative != gatherMemoCreative
+            || manager != gatherMemoRecipeManager) {
+            gatherSeedMemo.clear();
+            foodSourceCropMemo.clear();
+            gatherMemoToolsSignature = toolsSig;
+            gatherMemoCreative = creative;
+            gatherMemoRecipeManager = manager;
+        }
+    }
+
+    private boolean matchesGatherStateCached(BlockState state, ResourceSelector selector) {
+        if (state == null || state.isAir()) return false;
+        ensureGatherMemoFresh();
+        return matchesGatherStateInScan(state, selector);
+    }
+
+    private boolean matchesGatherStateInScan(BlockState state, ResourceSelector selector) {
+        if (state == null || state.isAir()) return false;
+        Map<BlockState, Boolean> byState = gatherSeedMemo.computeIfAbsent(
+            selector.cacheKey,
+            key -> new IdentityHashMap<>()
         );
         Boolean cached = byState.get(state);
-        if (cached != null) {
-            return cached;
-        }
-        boolean result = matchesGatherBlock(position, selector, tool);
+        if (cached != null) return cached;
+        boolean result = evaluateGatherState(state, selector);
         if (byState.size() >= GATHER_SEED_MEMO_LIMIT) {
             byState.clear();
         }
         byState.put(state, result);
         return result;
+    }
+
+    private boolean evaluateGatherState(BlockState state, ResourceSelector selector) {
+        String blockId = id(state.getBlock());
+        if (!GatherCandidatePolicy.mayProduce(selector.cacheKey, blockId, state.is(BlockTags.LOGS))) return false;
+        boolean upperHalf = state.hasProperty(DoublePlantBlock.HALF)
+            && state.getValue(DoublePlantBlock.HALF) == DoubleBlockHalf.UPPER;
+        if (!GatherCandidatePolicy.harvestablePlantHalf(selector.cacheKey, blockId, upperHalf)) return false;
+        if (GatherCandidatePolicy.isProbabilisticKnownSource(selector.cacheKey, blockId)) return true;
+        if (npc.creativeResources() && selector.matches(state)) return true;
+        if (!(npc.level() instanceof ServerLevel level)) return false;
+        try {
+            ItemStack effectiveTool = bestGatherToolForState(state, selector);
+            return Block.getDrops(state, level, npc.blockPosition(), null, npc, effectiveTool).stream()
+                .anyMatch(selector::matches);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Scan-path guard for gather searches: rolling a block's loot table per
+     * candidate position is extremely expensive in modded packs (deep loot
+     * predicate stacks, enchantment predicate component maps), so cache the
+     * outcome per (requested selector, BlockState) and refresh whenever
+     * tools, creative mode, or recipes change.
+     */
+    private boolean matchesGatherBlockCached(BlockPos position, ResourceSelector selector, ItemStack tool) {
+        return matchesGatherStateCached(npc.level().getBlockState(position), selector);
     }
 
     private boolean isSafeGatherSeed(BlockPos position, ResourceSelector selector) {
@@ -12290,23 +12808,7 @@ public final class NpcTaskEngine {
     }
 
     private boolean matchesGatherBlock(BlockPos position, ResourceSelector selector, ItemStack tool) {
-        BlockState state = npc.level().getBlockState(position);
-        if (state.isAir()) return false;
-        String requestedSelector = (selector.parsed.tag() ? "#" : "") + selector.parsed.resourceId();
-        String blockId = id(state.getBlock());
-        if (!GatherCandidatePolicy.mayProduce(requestedSelector, blockId, state.is(BlockTags.LOGS))) return false;
-        boolean upperHalf = state.hasProperty(DoublePlantBlock.HALF)
-            && state.getValue(DoublePlantBlock.HALF) == DoubleBlockHalf.UPPER;
-        if (!GatherCandidatePolicy.harvestablePlantHalf(requestedSelector, blockId, upperHalf)) return false;
-        if (GatherCandidatePolicy.isProbabilisticKnownSource(requestedSelector, blockId)) return true;
-        if (npc.creativeResources() && selector.matches(state)) return true;
-        try {
-            ItemStack effectiveTool = bestGatherToolForState(state, selector);
-            return Block.getDrops(state, (ServerLevel) npc.level(), position, null, npc, effectiveTool).stream()
-                .anyMatch(selector::matches);
-        } catch (RuntimeException ignored) {
-            return false;
-        }
+        return matchesGatherStateCached(npc.level().getBlockState(position), selector);
     }
 
     private ItemStack creativeGatherStack(
@@ -12384,16 +12886,18 @@ public final class NpcTaskEngine {
     private Recipe<?> findCraftRecipe(String outputId, String materialContextId) {
         List<Recipe<?>> recipes = new ArrayList<>();
         List<CraftRecipeSelectionPolicy.Candidate> policyCandidates = new ArrayList<>();
-        for (Recipe<?> recipe : RecipeCompat.recipes(npc.level().getRecipeManager())) {
-            if (recipe.getType() != RecipeType.CRAFTING || recipe.isSpecial()) continue;
-            ItemStack output = recipe.getResultItem(npc.level().registryAccess());
-            if (output.isEmpty() || !itemId(output).equals(outputId) || !recipe.canCraftInDimensions(3, 3)) continue;
+        for (Recipe<?> recipe : RecipeCompat.craftingByOutput(
+            npc.level().getRecipeManager(),
+            npc.level().registryAccess(),
+            outputId
+        )) {
+            if (!recipe.canCraftInDimensions(3, 3)) continue;
             List<List<String>> options = recipeIngredientOptions(recipe);
             if (!BuildMaterialPrerequisitePolicy.recipePreservesWoodFamily(
                 materialContextId,
                 options
             )) continue;
-            boolean inventoryReady = allocateIngredients(recipe.getIngredients()) != null;
+            boolean inventoryReady = allocateIngredientsForOutput(recipe.getIngredients(), outputId) != null;
             recipes.add(recipe);
             policyCandidates.add(new CraftRecipeSelectionPolicy.Candidate(
                 RecipeCompat.id(recipe).toString(),
@@ -12407,21 +12911,17 @@ public final class NpcTaskEngine {
     }
 
     private List<List<String>> recipeIngredientOptions(Recipe<?> recipe) {
-        return recipe.getIngredients().stream()
-            .map(ingredient -> Arrays.stream(ingredient.getItems())
-                .map(this::itemId)
-                .filter(candidateId -> !candidateId.equals("minecraft:air"))
-                .distinct()
-                .toList())
-            .toList();
+        return RecipeCompat.ingredientOptions(npc.level().getRecipeManager(), recipe);
     }
 
     private Recipe<?> findBasicBedCraftRecipe(String outputId) {
         Recipe<?> fallback = null;
-        for (Recipe<?> recipe : RecipeCompat.recipes(npc.level().getRecipeManager())) {
-            if (recipe.getType() != RecipeType.CRAFTING || recipe.isSpecial() || !recipe.canCraftInDimensions(3, 3)) continue;
-            ItemStack output = recipe.getResultItem(npc.level().registryAccess());
-            if (output.isEmpty() || !itemId(output).equals(outputId)) continue;
+        for (Recipe<?> recipe : RecipeCompat.craftingByOutput(
+            npc.level().getRecipeManager(),
+            npc.level().registryAccess(),
+            outputId
+        )) {
+            if (!recipe.canCraftInDimensions(3, 3)) continue;
             if (recipeIngredientOptions(recipe).stream().allMatch(List::isEmpty)) continue;
             if (fallback == null) fallback = recipe;
             int woolSlots = countRecipeIngredientSlots(recipe, id -> id.startsWith("minecraft:") && id.endsWith("_wool"));
@@ -12464,10 +12964,13 @@ public final class NpcTaskEngine {
     }
 
     private BlockPos findCraftingTableForTask(ActiveWork work) {
-        BlockPos local = findBlockAt(
+        BlockPos local = findBlockAtFiltered(
+            npc.blockPosition(),
+            state -> state.is(Blocks.CRAFTING_TABLE),
             position -> isReachableCraftingTable(work, position),
             CRAFT_WORKSTATION_SEARCH_RADIUS,
-            12
+            12,
+            -1
         );
         if (local != null) return local;
         ServerPlayer owner = npc.owner();
@@ -12700,6 +13203,8 @@ public final class NpcTaskEngine {
             npc.getLookControl().setLookAt(Vec3.atCenterOf(target));
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             return true;
         }
         if (teleportNearTaskTargetWhenAllowed(
@@ -12711,7 +13216,12 @@ public final class NpcTaskEngine {
         )) return false;
         maintainTaskChunkTicket(target);
         Path path = npc.getNavigation().getPath();
-        if (path == null || npc.getNavigation().isDone() || work.lastDistance < 0.0D) {
+        if ((path == null || npc.getNavigation().isDone() || work.lastDistance < 0.0D)
+            && (!target.equals(work.lastNavTarget)
+                || work.lastNavAttemptTick < 0
+                || work.ticks - work.lastNavAttemptTick >= GatherRetryPolicy.REPATH_INTERVAL_TICKS)) {
+            work.lastNavTarget = target.immutable();
+            work.lastNavAttemptTick = work.ticks;
             Path candidate = npc.getNavigation().createPath(target, 2);
             if (pathGetsWithinWorkstationReach(candidate, target, reach)) {
                 npc.getNavigation().moveTo(candidate, speed);
@@ -12727,6 +13237,8 @@ public final class NpcTaskEngine {
             work.targetBlock = null;
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            work.lastNavAttemptTick = -1;
+            work.lastNavTarget = null;
             npc.setStatus("\u5f53\u524d\u5de5\u4f5c\u53f0\u4e0d\u53ef\u8fbe\uff0c\u6b63\u5728\u5bfb\u627e\u5907\u9009\u6216\u5c31\u5730\u653e\u7f6e");
         }
         return false;
@@ -12844,14 +13356,14 @@ public final class NpcTaskEngine {
     }
 
     private Recipe<?> findCookingRecipe(String inputId) {
+        if (inputId == null || inputId.isBlank()) return null;
         ItemStack input = new ItemStack(item(inputId));
-        for (RecipeType<?> preferredType : List.of(RecipeType.SMELTING, RecipeType.BLASTING, RecipeType.SMOKING)) {
-            for (Recipe<?> recipe : RecipeCompat.recipes(npc.level().getRecipeManager())) {
-                if (recipe.getType() != preferredType) continue;
-                if (recipe.getIngredients().stream().anyMatch(ingredient -> ingredient.test(input))) return recipe;
-            }
-        }
-        return null;
+        if (input.isEmpty()) return null;
+        return RecipeCompat.findCookingByInput(
+            npc.level().getRecipeManager(),
+            input,
+            inputId
+        );
     }
 
     private Recipe<?> findSmeltingRecipeByOutput(String outputId) {
@@ -12862,25 +13374,43 @@ public final class NpcTaskEngine {
         String outputId,
         List<BuildMaterialPrerequisitePolicy.Requirement> policyRequirements
     ) {
+        return selectCookingRecipeByOutput(RecipeType.SMELTING, outputId, policyRequirements);
+    }
+
+    private Recipe<?> findCookingRecipeByOutput(
+        String outputId,
+        List<BuildMaterialPrerequisitePolicy.Requirement> policyRequirements
+    ) {
+        for (RecipeType<?> type : List.of(RecipeType.SMELTING, RecipeType.BLASTING, RecipeType.SMOKING)) {
+            Recipe<?> match = selectCookingRecipeByOutput(type, outputId, policyRequirements);
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    private Recipe<?> selectCookingRecipeByOutput(
+        RecipeType<?> type,
+        String outputId,
+        List<BuildMaterialPrerequisitePolicy.Requirement> policyRequirements
+    ) {
+        List<Recipe<?>> rawCandidates = RecipeCompat.cookingByOutput(
+            npc.level().getRecipeManager(),
+            npc.level().registryAccess(),
+            type,
+            outputId
+        );
+        if (rawCandidates.isEmpty()) return null;
         List<Recipe<?>> candidates = new ArrayList<>();
         List<SmeltingRecipeSelectionPolicy.Candidate> policyCandidates = new ArrayList<>();
-        for (Recipe<?> recipe : RecipeCompat.recipes(npc.level().getRecipeManager())) {
-            if (recipe.getType() != RecipeType.SMELTING) continue;
-            ItemStack output = recipe.getResultItem(npc.level().registryAccess());
-            if (output.isEmpty() || !itemId(output).equals(outputId) || recipe.getIngredients().isEmpty()) continue;
-            List<String> inputIds = Arrays.stream(recipe.getIngredients().get(0).getItems())
-                .map(this::itemId)
-                .filter(candidateId -> !candidateId.equals("minecraft:air"))
-                .distinct()
-                .toList();
+        for (Recipe<?> recipe : rawCandidates) {
+            if (recipe.getIngredients().isEmpty()) continue;
+            List<List<String>> options = recipeIngredientOptions(recipe);
+            List<String> inputIds = options.isEmpty() ? List.of() : options.get(0);
             candidates.add(recipe);
             policyCandidates.add(new SmeltingRecipeSelectionPolicy.Candidate(inputIds));
         }
-        Set<String> inventoryIds = new HashSet<>();
-        for (int slot = 0; slot < npc.inventory().getSlots(); slot++) {
-            ItemStack stack = npc.inventory().getStackInSlot(slot);
-            if (!stack.isEmpty()) inventoryIds.add(itemId(stack));
-        }
+        if (candidates.isEmpty()) return null;
+        Set<String> inventoryIds = currentInventoryItemIds();
         List<String> preferredInputIds = policyRequirements.stream()
             .map(BuildMaterialPrerequisitePolicy.Requirement::selector)
             .map(this::concreteBuildMaterialId)
@@ -12895,6 +13425,31 @@ public final class NpcTaskEngine {
         return selected < 0 ? null : candidates.get(selected);
     }
 
+    private Set<String> currentInventoryItemIds() {
+        Set<String> inventoryIds = new HashSet<>();
+        for (int slot = 0; slot < npc.inventory().getSlots(); slot++) {
+            ItemStack stack = npc.inventory().getStackInSlot(slot);
+            if (!stack.isEmpty()) inventoryIds.add(itemId(stack));
+        }
+        return inventoryIds;
+    }
+
+    private Set<String> activeGoalExclusions(ActiveWork work, String currentOutputId) {
+        Set<String> exclusions = new HashSet<>();
+        if (currentOutputId != null && !currentOutputId.isBlank()) {
+            exclusions.add(currentOutputId);
+        }
+        if (work != null) {
+            for (BuildMaterialGoal goal : work.buildMaterialGoals) {
+                if (goal.itemId != null && !goal.itemId.isBlank()) exclusions.add(goal.itemId);
+                if (goal.selector != null && !goal.selector.isBlank() && !goal.selector.startsWith("#")) {
+                    exclusions.add(goal.selector);
+                }
+            }
+        }
+        return exclusions;
+    }
+
     private String cookingWorkstation(RecipeType<?> type) {
         if (type == RecipeType.BLASTING) return "minecraft:blast_furnace";
         if (type == RecipeType.SMOKING) return "minecraft:smoker";
@@ -12902,10 +13457,15 @@ public final class NpcTaskEngine {
     }
 
     private List<Integer> allocateIngredients(List<Ingredient> ingredients) {
-        return CraftingIngredientAllocator.allocate(
+        return allocateIngredientsForOutput(ingredients, "");
+    }
+
+    private List<Integer> allocateIngredientsForOutput(List<Ingredient> ingredients, String excludedOutputItemId) {
+        return CraftingIngredientAllocator.allocateExcludingOutput(
             ingredients,
             WayfellowNpcEntity.INVENTORY_SIZE,
-            slot -> npc.inventory().getStackInSlot(slot)
+            slot -> npc.inventory().getStackInSlot(slot),
+            excludedOutputItemId
         );
     }
 
@@ -12930,7 +13490,8 @@ public final class NpcTaskEngine {
         Set<String> visiting
     ) {
         if (depth >= MAX_CRAFT_DEPENDENCY_DEPTH) return false;
-        Ingredient missing = firstMissingIngredient(parent.getIngredients());
+        String parentOutputId = itemId(parent.getResultItem(npc.level().registryAccess()));
+        Ingredient missing = firstMissingIngredientForOutput(parent.getIngredients(), parentOutputId);
         if (missing == null) return false;
 
         List<String> acceptedItemIds = Arrays.stream(missing.getItems())
@@ -12938,18 +13499,22 @@ public final class NpcTaskEngine {
             .filter(candidateId -> !candidateId.equals("minecraft:air"))
             .distinct()
             .toList();
+        if (acceptedItemIds.isEmpty()) return false;
         List<List<String>> parentIngredientOptions = recipeIngredientOptions(parent);
-
-        List<Recipe<?>> candidates = RecipeCompat.recipes(npc.level().getRecipeManager()).stream()
-            .filter(candidate -> candidate.getType() == RecipeType.CRAFTING && !candidate.isSpecial())
-            .filter(candidate -> candidate.canCraftInDimensions(3, 3))
-            .filter(candidate -> {
-                ItemStack output = candidate.getResultItem(npc.level().registryAccess());
-                return !output.isEmpty() && missing.test(output);
-            })
+        var registries = npc.level().registryAccess();
+        RecipeManager manager = npc.level().getRecipeManager();
+        Set<Recipe<?>> matchedCandidates = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (String acceptedId : acceptedItemIds) {
+            for (Recipe<?> candidate : RecipeCompat.craftingByOutput(manager, registries, acceptedId)) {
+                if (!candidate.canCraftInDimensions(3, 3)) continue;
+                ItemStack output = candidate.getResultItem(registries);
+                if (!output.isEmpty() && missing.test(output)) matchedCandidates.add(candidate);
+            }
+        }
+        List<Recipe<?>> candidates = matchedCandidates.stream()
             .sorted(Comparator
                 .<Recipe<?>>comparingInt(candidate -> {
-                    ItemStack output = candidate.getResultItem(npc.level().registryAccess());
+                    ItemStack output = candidate.getResultItem(registries);
                     return CraftRecipeSelectionPolicy.preferenceScore(
                         itemId(output),
                         craftRecipePolicyCandidate(candidate)
@@ -12961,7 +13526,7 @@ public final class NpcTaskEngine {
 
         for (Recipe<?> candidate : candidates) {
             if (candidate.getType() != RecipeType.CRAFTING || candidate.isSpecial() || !candidate.canCraftInDimensions(3, 3)) continue;
-            ItemStack output = candidate.getResultItem(npc.level().registryAccess()).copy();
+            ItemStack output = candidate.getResultItem(registries).copy();
             if (output.isEmpty() || !missing.test(output)) continue;
             List<List<String>> candidateIngredientOptions = recipeIngredientOptions(candidate);
             if (candidateIngredientOptions.stream().allMatch(List::isEmpty)) continue;
@@ -12970,6 +13535,7 @@ public final class NpcTaskEngine {
                 candidateIngredientOptions
             )) continue;
             String outputId = itemId(output);
+            if (outputId.equals(parentOutputId)) continue;
             if (!BuildMaterialPrerequisitePolicy.ingredientPreservesWoodFamily(
                 targetItemId,
                 outputId,
@@ -12983,14 +13549,14 @@ public final class NpcTaskEngine {
             )) continue;
             if (!visiting.add(outputId)) continue;
             try {
-                List<Integer> allocation = allocateIngredients(candidate.getIngredients());
+                List<Integer> allocation = allocateIngredientsForOutput(candidate.getIngredients(), outputId);
                 if (allocation == null && CraftRecipeSelectionPolicy.unsafeRecursivePrerequisite(
                     outputId,
                     candidateIngredientOptions
                 )) continue;
                 if (allocation == null
                     && craftMissingIngredient(work, candidate, targetItemId, depth + 1, visiting)) return true;
-                allocation = allocateIngredients(candidate.getIngredients());
+                allocation = allocateIngredientsForOutput(candidate.getIngredients(), outputId);
                 if (allocation == null) continue;
 
                 if (!candidate.canCraftInDimensions(2, 2)
@@ -13024,10 +13590,15 @@ public final class NpcTaskEngine {
     }
 
     private Ingredient firstMissingIngredient(List<Ingredient> ingredients) {
-        return CraftingIngredientAllocator.firstMissing(
+        return firstMissingIngredientForOutput(ingredients, "");
+    }
+
+    private Ingredient firstMissingIngredientForOutput(List<Ingredient> ingredients, String excludedOutputItemId) {
+        return CraftingIngredientAllocator.firstMissingExcludingOutput(
             ingredients,
             WayfellowNpcEntity.INVENTORY_SIZE,
-            slot -> npc.inventory().getStackInSlot(slot)
+            slot -> npc.inventory().getStackInSlot(slot),
+            excludedOutputItemId
         );
     }
 
@@ -13047,9 +13618,10 @@ public final class NpcTaskEngine {
     }
 
     private CraftRecipeSelectionPolicy.Candidate craftRecipePolicyCandidate(Recipe<?> recipe) {
+        String outputId = itemId(recipe.getResultItem(npc.level().registryAccess()));
         return new CraftRecipeSelectionPolicy.Candidate(
             RecipeCompat.id(recipe).toString(),
-            allocateIngredients(recipe.getIngredients()) != null,
+            allocateIngredientsForOutput(recipe.getIngredients(), outputId) != null,
             recipe.canCraftInDimensions(2, 2),
             recipeIngredientOptions(recipe)
         );
@@ -13166,7 +13738,14 @@ public final class NpcTaskEngine {
 
     private BlockPos findFishingWater(int requestedRadius) {
         int radius = Math.max(4, Math.min(64, requestedRadius));
-        return findBlockAt(this::isFishableWater, radius, 6);
+        return findBlockAtFiltered(
+            npc.blockPosition(),
+            state -> state.getFluidState().is(FluidTags.WATER),
+            this::isFishableWater,
+            radius,
+            6,
+            -1
+        );
     }
 
     private boolean isFishableWater(BlockPos position) {
@@ -13589,14 +14168,20 @@ public final class NpcTaskEngine {
 
     private void ensureHomeStorageChunks(ServerLevel level, NpcHomeStorage.Home home, int radius) {
         if (!home.dimension().equals(level.dimension())) return;
+        boolean dedicated = level.getServer() != null && level.getServer().isDedicatedServer();
+        if (!CompanionServerPolicy.get().mayForceLoadChunks(dedicated)) return;
         int clampedRadius = HomeStoragePolicy.clampRadius(radius);
         ChunkPos homeChunk = new ChunkPos(home.position());
         int chunkRadius = Math.max(0, (clampedRadius + 15) / 16);
+        level.getChunkSource().addRegionTicket(
+            TASK_CHUNK_TICKET,
+            homeChunk,
+            Math.max(2, chunkRadius + 1),
+            npc.getUUID()
+        );
         for (int x = homeChunk.x - chunkRadius; x <= homeChunk.x + chunkRadius; x++) {
             for (int z = homeChunk.z - chunkRadius; z <= homeChunk.z + chunkRadius; z++) {
-                ChunkPos chunk = new ChunkPos(x, z);
-                level.getChunkSource().addRegionTicket(TASK_CHUNK_TICKET, chunk, 2, npc.getUUID());
-                level.getChunk(x, z);
+                if (!level.hasChunk(x, z)) level.getChunk(x, z);
             }
         }
     }
@@ -13606,8 +14191,8 @@ public final class NpcTaskEngine {
         if (owner == null || !(npc.level() instanceof ServerLevel level)) return null;
         NpcHomeStorage.Home home = NpcHomeStorage.resolve(owner);
         ensureHomeStorageChunks(level, home, radius);
-        home = NpcHomeStorage.refresh(owner);
         if (!requireContents) {
+            home = NpcHomeStorage.refresh(owner);
             // An explicit organize task also works when the NPC backpack is empty:
             // perimeter chests are sources, while the planner still prioritizes indoor destinations.
             boolean allowOutside = work.kind.equals("organize-storage") || mayUseOutdoorStorage(level, home, work);
@@ -14109,17 +14694,17 @@ public final class NpcTaskEngine {
 
     private boolean craftOneMatching(ActiveWork work, String requestedId) {
         ResourceSelector selector = ResourceSelector.parse(requestedId);
-        for (Recipe<?> candidate : RecipeCompat.recipes(npc.level().getRecipeManager())) {
-            if (candidate.getType() != RecipeType.CRAFTING || !candidate.canCraftInDimensions(2, 2)) continue;
+        for (Recipe<?> candidate : RecipeCompat.crafting2x2Recipes(npc.level().getRecipeManager())) {
             ItemStack output = candidate.getResultItem(npc.level().registryAccess()).copy();
             if (output.isEmpty() || !selector.matches(output)) continue;
-            List<Integer> allocation = allocateIngredients(candidate.getIngredients());
+            String outputId = itemId(output);
+            List<Integer> allocation = allocateIngredientsForOutput(candidate.getIngredients(), outputId);
             if (allocation == null && craftMissingIngredient(work, candidate, 0, new HashSet<>())) return true;
-            allocation = allocateIngredients(candidate.getIngredients());
+            allocation = allocateIngredientsForOutput(candidate.getIngredients(), outputId);
             if (allocation == null) continue;
             if (work.ticks - work.lastActionTick < 8) return true;
             if (!canInsert(output)) {
-                fail(work, "NPC 背包没有空间接收工作站前置材料 " + itemId(output), "INVENTORY_FULL");
+                fail(work, "NPC 背包没有空间接收工作站前置材料 " + outputId, "INVENTORY_FULL");
                 return true;
             }
             work.lastActionTick = work.ticks;
@@ -14128,7 +14713,7 @@ public final class NpcTaskEngine {
             recordInventoryAction(work, "craft-output");
             npc.swing(InteractionHand.MAIN_HAND);
             npc.addExhaustion(0.02F);
-            progress(work, activeProgress(work), "先制作工作站材料 " + itemId(output));
+            progress(work, activeProgress(work), "先制作工作站材料 " + outputId);
             return true;
         }
         return false;
@@ -14166,17 +14751,180 @@ public final class NpcTaskEngine {
     }
 
     private BlockPos findStorage(int radius, int verticalRadius) {
-        return findBlockAt(position -> {
-            return StorageContainers.isHomeStorage(npc.level(), position, npc.level().getBlockEntity(position));
-        }, radius, verticalRadius);
+        if (!(npc.level() instanceof ServerLevel)) {
+            return findBlockAt(position -> StorageContainers.isHomeStorage(
+                npc.level(),
+                position,
+                npc.level().getBlockEntity(position)
+            ), radius, verticalRadius);
+        }
+        return findBlockEntityAt(
+            npc.blockPosition(),
+            be -> StorageContainers.isHomeStorage(npc.level(), be.getBlockPos(), be),
+            radius,
+            verticalRadius
+        );
     }
 
     private BlockPos findBlock(Predicate<BlockState> predicate, int radius, int verticalRadius) {
-        return findBlockAt(position -> predicate.test(npc.level().getBlockState(position)), radius, verticalRadius);
+        return findBlockAtFiltered(
+            npc.blockPosition(),
+            predicate,
+            position -> true,
+            radius,
+            verticalRadius,
+            -1
+        );
     }
 
     private BlockPos findBlockAt(Predicate<BlockPos> predicate, int radius, int verticalRadius) {
         return findBlockAt(npc.blockPosition(), predicate, radius, verticalRadius);
+    }
+
+    private BlockPos findBlockAtFiltered(
+        BlockPos origin,
+        Predicate<BlockState> statePreFilter,
+        Predicate<BlockPos> predicate,
+        int radius,
+        int verticalRadius,
+        int excludeInnerVerticalRadius
+    ) {
+        if (!(npc.level() instanceof ServerLevel level)) {
+            return findBlockAt(origin, predicate, radius, verticalRadius);
+        }
+        int ox = origin.getX();
+        int oy = origin.getY();
+        int oz = origin.getZ();
+        int minX = ox - radius;
+        int maxX = ox + radius;
+        int minY = Math.max(level.getMinBuildHeight(), oy - verticalRadius);
+        int maxY = Math.min(level.getMaxBuildHeight() - 1, oy + verticalRadius);
+        if (minY > maxY) return null;
+        int minZ = oz - radius;
+        int maxZ = oz + radius;
+        int originChunkX = SectionPos.blockToSectionCoord(ox);
+        int originChunkZ = SectionPos.blockToSectionCoord(oz);
+        int minChunkX = SectionPos.blockToSectionCoord(minX);
+        int maxChunkX = SectionPos.blockToSectionCoord(maxX);
+        int minChunkZ = SectionPos.blockToSectionCoord(minZ);
+        int maxChunkZ = SectionPos.blockToSectionCoord(maxZ);
+        int maxChunkRing = Math.max(
+            Math.max(originChunkX - minChunkX, maxChunkX - originChunkX),
+            Math.max(originChunkZ - minChunkZ, maxChunkZ - originChunkZ)
+        );
+        int minSecY = SectionPos.blockToSectionCoord(minY);
+        int maxSecY = SectionPos.blockToSectionCoord(maxY);
+        boolean checkAirSections = statePreFilter != null && statePreFilter.test(Blocks.AIR.defaultBlockState());
+
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        long deadline = System.nanoTime() + 12_000_000L;
+        int probes = 0;
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+
+        for (int chunkRing = 0; chunkRing <= maxChunkRing; chunkRing++) {
+            int ringMinDist = Math.max(0, (chunkRing - 1) * 16);
+            if (best != null && (double) ringMinDist * ringMinDist >= bestDistSq) break;
+            int cMinX = Math.max(minChunkX, originChunkX - chunkRing);
+            int cMaxX = Math.min(maxChunkX, originChunkX + chunkRing);
+            int cMinZ = Math.max(minChunkZ, originChunkZ - chunkRing);
+            int cMaxZ = Math.min(maxChunkZ, originChunkZ + chunkRing);
+            for (int cx = cMinX; cx <= cMaxX; cx++) {
+                for (int cz = cMinZ; cz <= cMaxZ; cz++) {
+                    if (Math.max(Math.abs(cx - originChunkX), Math.abs(cz - originChunkZ)) != chunkRing) continue;
+                    if (System.nanoTime() > deadline) return best;
+                    LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                    if (chunk == null) continue;
+                    int chunkMinX = Math.max(minX, SectionPos.sectionToBlockCoord(cx));
+                    int chunkMaxX = Math.min(maxX, SectionPos.sectionToBlockCoord(cx) + 15);
+                    int chunkMinZ = Math.max(minZ, SectionPos.sectionToBlockCoord(cz));
+                    int chunkMaxZ = Math.min(maxZ, SectionPos.sectionToBlockCoord(cz) + 15);
+                    double chunkDx = ox < chunkMinX ? (chunkMinX - ox) : (ox > chunkMaxX ? (ox - chunkMaxX) : 0);
+                    double chunkDz = oz < chunkMinZ ? (chunkMinZ - oz) : (oz > chunkMaxZ ? (oz - chunkMaxZ) : 0);
+                    if (best != null && (chunkDx * chunkDx + chunkDz * chunkDz) >= bestDistSq) continue;
+                    LevelChunkSection[] sections = chunk.getSections();
+                    for (int secY = minSecY; secY <= maxSecY; secY++) {
+                        int secIndex = level.getSectionIndexFromSectionY(secY);
+                        if (secIndex < 0 || secIndex >= sections.length) continue;
+                        LevelChunkSection section = sections[secIndex];
+                        if (section == null || (section.hasOnlyAir() && !checkAirSections)) continue;
+                        if (statePreFilter != null && !section.maybeHas(statePreFilter)) continue;
+                        int secMinY = Math.max(minY, SectionPos.sectionToBlockCoord(secY));
+                        int secMaxY = Math.min(maxY, SectionPos.sectionToBlockCoord(secY) + 15);
+                        double secDy = oy < secMinY ? (secMinY - oy) : (oy > secMaxY ? (oy - secMaxY) : 0);
+                        if (best != null && (chunkDx * chunkDx + secDy * secDy + chunkDz * chunkDz) >= bestDistSq) {
+                            continue;
+                        }
+                        for (int y = secMinY; y <= secMaxY; y++) {
+                            if (excludeInnerVerticalRadius >= 0 && Math.abs(y - oy) <= excludeInnerVerticalRadius) continue;
+                            double dy = y - oy;
+                            double dySq = dy * dy;
+                            if (dySq >= bestDistSq) continue;
+                            int ly = y & 15;
+                            for (int x = chunkMinX; x <= chunkMaxX; x++) {
+                                double dx = x - ox;
+                                double dxdySq = dx * dx + dySq;
+                                if (dxdySq >= bestDistSq) continue;
+                                int lx = x & 15;
+                                for (int z = chunkMinZ; z <= chunkMaxZ; z++) {
+                                    double dz = z - oz;
+                                    double distSq = dxdySq + dz * dz;
+                                    if (distSq >= bestDistSq) continue;
+                                    if ((++probes & 255) == 0 && System.nanoTime() > deadline) {
+                                        return best;
+                                    }
+                                    if (statePreFilter != null
+                                        && !statePreFilter.test(section.getBlockState(lx, ly, z & 15))) {
+                                        continue;
+                                    }
+                                    cursor.set(x, y, z);
+                                    if (!predicate.test(cursor)) continue;
+                                    best = cursor.immutable();
+                                    bestDistSq = distSq;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    private BlockPos findBlockEntityAt(
+        BlockPos origin,
+        Predicate<BlockEntity> filter,
+        int radius,
+        int verticalRadius
+    ) {
+        if (!(npc.level() instanceof ServerLevel level)) return null;
+        int ox = origin.getX();
+        int oy = origin.getY();
+        int oz = origin.getZ();
+        int minChunkX = SectionPos.blockToSectionCoord(ox - radius);
+        int maxChunkX = SectionPos.blockToSectionCoord(ox + radius);
+        int minChunkZ = SectionPos.blockToSectionCoord(oz - radius);
+        int maxChunkZ = SectionPos.blockToSectionCoord(oz + radius);
+        BlockPos best = null;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+            for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null) continue;
+                for (Map.Entry<BlockPos, BlockEntity> entry : chunk.getBlockEntities().entrySet()) {
+                    BlockPos pos = entry.getKey();
+                    int dx = pos.getX() - ox;
+                    int dy = pos.getY() - oy;
+                    int dz = pos.getZ() - oz;
+                    if (Math.abs(dx) > radius || Math.abs(dz) > radius || Math.abs(dy) > verticalRadius) continue;
+                    double distSq = (double) dx * dx + (double) dy * dy + (double) dz * dz;
+                    if (distSq >= bestDistSq || !filter.test(entry.getValue())) continue;
+                    best = pos.immutable();
+                    bestDistSq = distSq;
+                }
+            }
+        }
+        return best;
     }
 
     private BlockPos findBlockAt(
@@ -14185,22 +14933,49 @@ public final class NpcTaskEngine {
         int radius,
         int verticalRadius
     ) {
-        long searchDeadline = System.nanoTime() + 50_000_000L;
+        long searchDeadline = System.nanoTime() + 12_000_000L;
         int probes = 0;
+        ServerLevel serverLevel = npc.level() instanceof ServerLevel sl ? sl : null;
+        int minBuildY = npc.level().getMinBuildHeight();
+        int maxBuildY = npc.level().getMaxBuildHeight() - 1;
+        int ox = origin.getX();
+        int oy = origin.getY();
+        int oz = origin.getZ();
+        int minY = Math.max(-verticalRadius, minBuildY - oy);
+        int maxY = Math.min(verticalRadius, maxBuildY - oy);
+        int cachedChunkX = Integer.MIN_VALUE;
+        int cachedChunkZ = Integer.MIN_VALUE;
+        boolean cachedChunkLoaded = false;
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
         for (int ring = 0; ring <= radius; ring++) {
             BlockPos best = null;
             double bestDistance = Double.MAX_VALUE;
-            for (int y = -verticalRadius; y <= verticalRadius; y++) {
-                for (int x = -ring; x <= ring; x++) {
-                    for (int z = -ring; z <= ring; z++) {
-                        if (ring > 0 && Math.abs(x) != ring && Math.abs(z) != ring) continue;
-                        if ((++probes & 511) == 0 && System.nanoTime() > searchDeadline) {
-                            return null;
+            for (int x = -ring; x <= ring; x++) {
+                int bx = ox + x;
+                int cx = SectionPos.blockToSectionCoord(bx);
+                for (int z = -ring; z <= ring; z++) {
+                    if (ring > 0 && Math.abs(x) != ring && Math.abs(z) != ring) continue;
+                    int bz = oz + z;
+                    if (serverLevel != null) {
+                        int cz = SectionPos.blockToSectionCoord(bz);
+                        if (cx != cachedChunkX || cz != cachedChunkZ) {
+                            cachedChunkX = cx;
+                            cachedChunkZ = cz;
+                            cachedChunkLoaded = serverLevel.getChunkSource().getChunkNow(cx, cz) != null;
                         }
-                        BlockPos position = origin.offset(x, y, z);
-                        double distance = position.distSqr(origin);
-                        if (distance >= bestDistance || !predicate.test(position)) continue;
-                        best = position.immutable();
+                        if (!cachedChunkLoaded) continue;
+                    }
+                    double horizDist = (double) x * x + (double) z * z;
+                    if (horizDist >= bestDistance) continue;
+                    for (int y = minY; y <= maxY; y++) {
+                        double distance = horizDist + (double) y * y;
+                        if (distance >= bestDistance) continue;
+                        if ((++probes & 255) == 0 && System.nanoTime() > searchDeadline) {
+                            return best;
+                        }
+                        cursor.set(bx, oy + y, bz);
+                        if (!predicate.test(cursor)) continue;
+                        best = cursor.immutable();
                         bestDistance = distance;
                     }
                 }
@@ -14530,11 +15305,18 @@ public final class NpcTaskEngine {
     }
 
     private String itemId(ItemStack stack) {
-        return stack.isEmpty() ? "minecraft:air" : BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+        if (stack.isEmpty()) return "minecraft:air";
+        return ITEM_ID_CACHE.computeIfAbsent(
+            stack.getItem(),
+            item -> BuiltInRegistries.ITEM.getKey(item).toString()
+        );
     }
 
     private String id(Block block) {
-        return BuiltInRegistries.BLOCK.getKey(block).toString();
+        return BLOCK_ID_CACHE.computeIfAbsent(
+            block,
+            candidate -> BuiltInRegistries.BLOCK.getKey(candidate).toString()
+        );
     }
 
     private String id(Entity entity) {
@@ -14812,6 +15594,7 @@ public final class NpcTaskEngine {
         checkpoint.addProperty("bedPlacementPending", work.bedPlacementPending);
         checkpoint.addProperty("craftDelivered", work.craftDelivered);
         if (work.outputItemId != null) checkpoint.addProperty("outputItemId", work.outputItemId);
+        if (work.smeltInputItemId != null) checkpoint.addProperty("smeltInputItemId", work.smeltInputItemId);
         if (work.craftGatherItemId != null) checkpoint.addProperty("craftGatherItemId", work.craftGatherItemId);
         if (work.bedSheepTargetId != null) checkpoint.addProperty("bedSheepTargetId", work.bedSheepTargetId.toString());
         if (work.foodAnimalTargetId != null) checkpoint.addProperty("foodAnimalTargetId", work.foodAnimalTargetId.toString());
@@ -14982,6 +15765,7 @@ public final class NpcTaskEngine {
         work.bedPlacementPending = value.has("bedPlacementPending") && value.get("bedPlacementPending").getAsBoolean();
         work.craftDelivered = integer(value, "craftDelivered", 0);
         work.outputItemId = string(value, "outputItemId", null);
+        work.smeltInputItemId = string(value, "smeltInputItemId", null);
         work.craftGatherItemId = string(value, "craftGatherItemId", null);
         work.bedSheepTargetId = parseUuid(string(value, "bedSheepTargetId", null));
         work.foodAnimalTargetId = parseUuid(string(value, "foodAnimalTargetId", null));
@@ -15369,35 +16153,55 @@ public final class NpcTaskEngine {
     }
 
     private static final class ResourceSelector {
+        private static final int MAX_CACHED_SELECTORS = 1024;
+        private static final Map<String, ResourceSelector> CACHE = new ConcurrentHashMap<>();
+
         private final ResourceSelectorPolicy.Parsed parsed;
+        private final String cacheKey;
         private final ResourceLocation location;
+        private final TagKey<Item> itemTag;
+        private final TagKey<Block> blockTag;
+        private final Item exactItem;
+        private final Block exactBlock;
 
         private ResourceSelector(ResourceSelectorPolicy.Parsed parsed) {
             this.parsed = parsed;
+            this.cacheKey = (parsed.tag() ? "#" : "") + parsed.resourceId();
             this.location = ResourceLocation.parse(parsed.resourceId());
+            if (parsed.tag()) {
+                this.itemTag = TagKey.create(Registries.ITEM, location);
+                this.blockTag = TagKey.create(Registries.BLOCK, location);
+                this.exactItem = null;
+                this.exactBlock = null;
+            } else {
+                this.itemTag = null;
+                this.blockTag = null;
+                this.exactItem = BuiltInRegistries.ITEM.getOptional(location).orElse(null);
+                this.exactBlock = BuiltInRegistries.BLOCK.getOptional(location).orElse(null);
+            }
         }
 
         private static ResourceSelector parse(String value) {
-            return new ResourceSelector(ResourceSelectorPolicy.parse(value));
+            String key = value == null ? "" : value;
+            ResourceSelector cached = CACHE.get(key);
+            if (cached != null) return cached;
+            ResourceSelector created = new ResourceSelector(ResourceSelectorPolicy.parse(value));
+            if (CACHE.size() >= MAX_CACHED_SELECTORS) CACHE.clear();
+            CACHE.putIfAbsent(key, created);
+            return created;
         }
 
         private boolean matches(ItemStack stack) {
             if (stack.isEmpty()) return false;
-            String candidateId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
-            return ResourceSelectorPolicy.matches(
-                parsed,
-                candidateId,
-                ignored -> stack.is(TagKey.create(Registries.ITEM, location))
-            );
+            if (parsed.tag()) return stack.is(itemTag);
+            if (exactItem != null) return stack.is(exactItem);
+            return parsed.resourceId().equals(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
         }
 
         private boolean matches(BlockState state) {
-            String candidateId = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-            return ResourceSelectorPolicy.matches(
-                parsed,
-                candidateId,
-                ignored -> state.is(TagKey.create(Registries.BLOCK, location))
-            );
+            if (parsed.tag()) return state.is(blockTag);
+            if (exactBlock != null) return state.is(exactBlock);
+            return parsed.resourceId().equals(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
         }
 
         private boolean isExact(String itemId) {
@@ -15405,8 +16209,8 @@ public final class NpcTaskEngine {
         }
 
         private Item firstItem() {
-            if (!parsed.tag()) return BuiltInRegistries.ITEM.get(location);
-            return BuiltInRegistries.ITEM.getTag(TagKey.create(Registries.ITEM, location))
+            if (!parsed.tag()) return exactItem != null ? exactItem : BuiltInRegistries.ITEM.get(location);
+            return BuiltInRegistries.ITEM.getTag(itemTag)
                 .flatMap(items -> items.stream().findFirst())
                 .map(holder -> holder.value())
                 .orElse(Items.AIR);
@@ -15423,7 +16227,7 @@ public final class NpcTaskEngine {
         private final String itemId;
         private final String selector;
         private final String materialContextId;
-        private final int targetCount;
+        private int targetCount;
         private final int startedTick;
         private int lastInventoryCount;
         private int stalledTicks;
@@ -15537,6 +16341,7 @@ public final class NpcTaskEngine {
         private boolean bedPlacementPending;
         private boolean buildCheckpointInvalid;
         private String outputItemId;
+        private String smeltInputItemId;
         private String craftGatherItemId;
         private String deepMiningPhase = "";
         private String deepMiningItemId = "";
@@ -15565,9 +16370,19 @@ public final class NpcTaskEngine {
         private int foodCookingTargetCount;
         private int foodCookedCount;
         private int foodTransferredCount;
+        private int lastNavAttemptTick = -1;
+        private int lastDeepMiningScanTick = -100;
+        private int ranchAnimalCandidateCursor;
+        private int ranchAnimalSearchBatches;
+        private boolean ranchAnimalMoreBatchesPending;
+        private int foodAnimalCandidateCursor;
+        private int foodAnimalSearchBatches;
+        private boolean foodAnimalMoreBatchesPending;
         private Vec3 destination;
         private BlockPos targetBlock;
         private BlockPos lastTeleportTarget;
+        private BlockPos lastNavTarget;
+        private BlockPos lastDeepMiningScanPos;
         private BlockPos gatherTimedTarget;
         private BlockPos workstation;
         private MachineTaskRunner machineTask;

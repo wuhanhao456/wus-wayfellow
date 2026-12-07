@@ -35,6 +35,29 @@ final class SmeltingRecipeSelectionPolicy {
         return selected;
     }
 
+    static String selectInputItemId(
+        List<String> candidateInputIds,
+        Set<String> inventoryItemIds,
+        List<String> preferredInputIds
+    ) {
+        if (candidateInputIds == null || candidateInputIds.isEmpty()) return "";
+        List<String> valid = candidateInputIds.stream()
+            .filter(id -> id != null && !id.isBlank() && !id.equals("minecraft:air"))
+            .toList();
+        if (valid.isEmpty()) return "";
+        if (inventoryItemIds != null) {
+            for (String candidate : valid) {
+                if (inventoryItemIds.contains(candidate)) return candidate;
+            }
+        }
+        if (preferredInputIds != null) {
+            for (String candidate : valid) {
+                if (preferredInputIds.contains(candidate)) return candidate;
+            }
+        }
+        return valid.get(0);
+    }
+
     private static int rank(Candidate candidate, Set<String> inventory, Set<String> preferred) {
         if (candidate.inputItemIds().stream().anyMatch(inventory::contains)) return 0;
         if (candidate.inputItemIds().stream().anyMatch(preferred::contains)) return 1;

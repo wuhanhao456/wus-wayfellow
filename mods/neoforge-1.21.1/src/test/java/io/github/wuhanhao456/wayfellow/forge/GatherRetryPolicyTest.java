@@ -329,4 +329,57 @@ final class GatherRetryPolicyTest {
         assertEquals(GatherRetryPolicy.MAX_PATH_FAILURES, failures);
         assertTrue(GatherRetryPolicy.targetIsUnreachable(failures, 0));
     }
+
+    @Test
+    void rotatesAnimalPathCandidatesAcrossBoundedBatches() {
+        GatherRetryPolicy.CandidateBatch first = GatherRetryPolicy.nextCandidateBatch(
+            0,
+            30,
+            GatherRetryPolicy.MAX_ANIMAL_PATH_CANDIDATES_PER_SEARCH
+        );
+        assertEquals(0, first.startIndex());
+        assertEquals(12, first.endExclusive());
+        assertEquals(12, first.nextCursor());
+        assertFalse(first.sweepComplete());
+        assertTrue(GatherRetryPolicy.hasMoreAnimalSearchBatches(first, 1));
+
+        GatherRetryPolicy.CandidateBatch second = GatherRetryPolicy.nextCandidateBatch(
+            first.nextCursor(),
+            30,
+            GatherRetryPolicy.MAX_ANIMAL_PATH_CANDIDATES_PER_SEARCH
+        );
+        assertEquals(12, second.startIndex());
+        assertEquals(24, second.endExclusive());
+        assertEquals(24, second.nextCursor());
+        assertFalse(second.sweepComplete());
+        assertTrue(GatherRetryPolicy.hasMoreAnimalSearchBatches(second, 2));
+
+        GatherRetryPolicy.CandidateBatch third = GatherRetryPolicy.nextCandidateBatch(
+            second.nextCursor(),
+            30,
+            GatherRetryPolicy.MAX_ANIMAL_PATH_CANDIDATES_PER_SEARCH
+        );
+        assertEquals(24, third.startIndex());
+        assertEquals(30, third.endExclusive());
+        assertEquals(0, third.nextCursor());
+        assertTrue(third.sweepComplete());
+        assertFalse(GatherRetryPolicy.hasMoreAnimalSearchBatches(third, 3));
+
+        GatherRetryPolicy.CandidateBatch shrunk = GatherRetryPolicy.nextCandidateBatch(24, 5, 12);
+        assertEquals(0, shrunk.startIndex());
+        assertEquals(5, shrunk.endExclusive());
+        assertEquals(0, shrunk.nextCursor());
+        assertTrue(shrunk.sweepComplete());
+
+        GatherRetryPolicy.CandidateBatch empty = GatherRetryPolicy.nextCandidateBatch(5, 0, 12);
+        assertEquals(0, empty.startIndex());
+        assertEquals(0, empty.endExclusive());
+        assertEquals(0, empty.nextCursor());
+        assertTrue(empty.sweepComplete());
+
+        assertFalse(GatherRetryPolicy.hasMoreAnimalSearchBatches(
+            first,
+            GatherRetryPolicy.MAX_ANIMAL_SEARCH_BATCHES_PER_SWEEP
+        ));
+    }
 }
