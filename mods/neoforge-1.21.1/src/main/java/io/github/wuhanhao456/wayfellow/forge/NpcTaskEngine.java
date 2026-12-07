@@ -5422,6 +5422,7 @@ public final class NpcTaskEngine {
             work.noWorkTicks = 0;
             work.stalledTicks = 0;
             work.lastDistance = -1;
+            resetRanchAnimalSearchCursor(work);
         }
         if (work.ticks - work.lastSearchTick >= 10) {
             work.lastSearchTick = work.ticks;
@@ -5432,11 +5433,16 @@ public final class NpcTaskEngine {
                 work.gatherPathFailures = 0;
                 return true;
             }
-            if (work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) {
+            if (work.ranchAnimalMoreBatchesPending) {
+                work.noWorkTicks = Math.min(work.noWorkTicks, 30);
+            } else if (work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) {
                 work.gatherSearchRadius = FoodProvisionPolicy.nextSearchRadius(work.gatherSearchRadius);
+                resetRanchAnimalSearchCursor(work);
             }
         }
-        if (++work.noWorkTicks <= 40 || work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) return false;
+        if (work.ranchAnimalMoreBatchesPending
+            || ++work.noWorkTicks <= 40
+            || work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) return false;
         int maxExcursions = Math.min(64, Math.max(1, (int) Math.ceil(requestedRadius / GATHER_EXCURSION_DISTANCE) * 8));
         if (work.gatherExcursions >= maxExcursions) {
             fail(work, "扩大范围后仍没有找到可牵引的成年牲畜", "RANCH_ANIMAL_NOT_FOUND");
@@ -5447,6 +5453,7 @@ public final class NpcTaskEngine {
         work.gatherSearchRadius = 16;
         work.noWorkTicks = 0;
         work.lastSearchTick = -10;
+        resetRanchAnimalSearchCursor(work);
         progress(work, activeProgress(work), "附近没有合适牲畜，正在前往第 " + work.gatherExcursions + " 个搜索区");
         return false;
     }
@@ -5456,7 +5463,7 @@ public final class NpcTaskEngine {
         for (Animal housed : ranchAnimals(work, work.ranchPenCenter, "any")) {
             housedByType.merge(id(housed), 1, Integer::sum);
         }
-        return npc.level().getEntitiesOfClass(
+        List<Animal> candidates = npc.level().getEntitiesOfClass(
             Animal.class,
             npc.getBoundingBox().inflate(radius, 16.0D, radius),
             animal -> isEligibleRanchAnimal(work, animal, animalType)
@@ -5464,10 +5471,33 @@ public final class NpcTaskEngine {
             .sorted(Comparator
                 .comparingInt((Animal animal) -> housedByType.getOrDefault(id(animal), 0))
                 .thenComparingDouble(npc::distanceToSqr))
-            .limit(12)
-            .filter(animal -> npc.getNavigation().createPath(animal, 0) != null)
-            .findFirst()
-            .orElse(null);
+            .toList();
+        GatherRetryPolicy.CandidateBatch batch = GatherRetryPolicy.nextCandidateBatch(
+            work.ranchAnimalCandidateCursor,
+            candidates.size(),
+            GatherRetryPolicy.MAX_ANIMAL_PATH_CANDIDATES_PER_SEARCH
+        );
+        for (int i = batch.startIndex(); i < batch.endExclusive(); i++) {
+            Animal candidate = candidates.get(i);
+            if (npc.getNavigation().createPath(candidate, 0) != null) {
+                resetRanchAnimalSearchCursor(work);
+                return candidate;
+            }
+        }
+        work.ranchAnimalSearchBatches++;
+        work.ranchAnimalMoreBatchesPending = GatherRetryPolicy.hasMoreAnimalSearchBatches(
+            batch,
+            work.ranchAnimalSearchBatches
+        );
+        work.ranchAnimalCandidateCursor = work.ranchAnimalMoreBatchesPending ? batch.nextCursor() : 0;
+        if (!work.ranchAnimalMoreBatchesPending) work.ranchAnimalSearchBatches = 0;
+        return null;
+    }
+
+    private void resetRanchAnimalSearchCursor(ActiveWork work) {
+        work.ranchAnimalCandidateCursor = 0;
+        work.ranchAnimalSearchBatches = 0;
+        work.ranchAnimalMoreBatchesPending = false;
     }
 
     private Animal resolveRanchAnimalTarget(ActiveWork work, boolean allowNpcLeash) {
@@ -6124,6 +6154,7 @@ public final class NpcTaskEngine {
                 work.noWorkTicks = 0;
                 work.stalledTicks = 0;
                 work.lastDistance = -1;
+                resetFoodAnimalSearchCursor(work);
             } else {
                 if (!approachGatherDestination(
                     work,
@@ -6142,6 +6173,7 @@ public final class NpcTaskEngine {
                 work.gatherSearchRadius = 16;
                 work.lastSearchTick = -10;
                 work.noWorkTicks = 0;
+                resetFoodAnimalSearchCursor(work);
             }
         }
 
@@ -6170,13 +6202,19 @@ public final class NpcTaskEngine {
                 work.stalledTicks = 0;
                 work.lastDistance = -1;
                 work.failedActions = 0;
+                resetFoodAnimalSearchCursor(work);
+            } else if (!source.equals("forage") && work.foodAnimalMoreBatchesPending) {
+                work.noWorkTicks = Math.min(work.noWorkTicks, 30);
             } else if (work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) {
                 work.gatherSearchRadius = FoodProvisionPolicy.nextSearchRadius(work.gatherSearchRadius);
+                resetFoodAnimalSearchCursor(work);
             }
         }
 
         if (work.targetBlock != null || work.foodAnimalTargetId != null) return;
-        if (++work.noWorkTicks <= 40 || work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) return;
+        if ((!source.equals("forage") && work.foodAnimalMoreBatchesPending)
+            || ++work.noWorkTicks <= 40
+            || work.gatherSearchRadius < FoodProvisionPolicy.LOCAL_SEARCH_RADIUS) return;
         if (work.gatherExcursions >= FoodProvisionPolicy.MAX_EXCURSIONS) {
             fail(work, "远程搜索后仍没有足够的安全食物来源", "FOOD_SOURCE_NOT_FOUND");
             return;
@@ -6186,6 +6224,7 @@ public final class NpcTaskEngine {
         work.gatherSearchRadius = 16;
         work.noWorkTicks = 0;
         work.lastSearchTick = -10;
+        resetFoodAnimalSearchCursor(work);
         progress(work, activeProgress(work), "附近安全食物不足，正在前往第 " + work.gatherExcursions + " 个远程寻食区");
     }
 
@@ -6545,13 +6584,36 @@ public final class NpcTaskEngine {
         );
         boolean survivalFallback = isSurvivalReserveProvision(work)
             && work.gatherExcursions >= 8;
-        return candidates.stream()
+        List<Animal> eligible = candidates.stream()
             .filter(animal -> maySelectFoodAnimal(animal, candidates, survivalFallback))
             .sorted(Comparator.comparingDouble(npc::distanceToSqr))
-            .limit(12)
-            .filter(animal -> npc.getNavigation().createPath(animal, 0) != null)
-            .findFirst()
-            .orElse(null);
+            .toList();
+        GatherRetryPolicy.CandidateBatch batch = GatherRetryPolicy.nextCandidateBatch(
+            work.foodAnimalCandidateCursor,
+            eligible.size(),
+            GatherRetryPolicy.MAX_ANIMAL_PATH_CANDIDATES_PER_SEARCH
+        );
+        for (int i = batch.startIndex(); i < batch.endExclusive(); i++) {
+            Animal candidate = eligible.get(i);
+            if (npc.getNavigation().createPath(candidate, 0) != null) {
+                resetFoodAnimalSearchCursor(work);
+                return candidate;
+            }
+        }
+        work.foodAnimalSearchBatches++;
+        work.foodAnimalMoreBatchesPending = GatherRetryPolicy.hasMoreAnimalSearchBatches(
+            batch,
+            work.foodAnimalSearchBatches
+        );
+        work.foodAnimalCandidateCursor = work.foodAnimalMoreBatchesPending ? batch.nextCursor() : 0;
+        if (!work.foodAnimalMoreBatchesPending) work.foodAnimalSearchBatches = 0;
+        return null;
+    }
+
+    private void resetFoodAnimalSearchCursor(ActiveWork work) {
+        work.foodAnimalCandidateCursor = 0;
+        work.foodAnimalSearchBatches = 0;
+        work.foodAnimalMoreBatchesPending = false;
     }
 
     private Animal resolveFoodAnimalTarget(ActiveWork work) {
@@ -16310,6 +16372,12 @@ public final class NpcTaskEngine {
         private int foodTransferredCount;
         private int lastNavAttemptTick = -1;
         private int lastDeepMiningScanTick = -100;
+        private int ranchAnimalCandidateCursor;
+        private int ranchAnimalSearchBatches;
+        private boolean ranchAnimalMoreBatchesPending;
+        private int foodAnimalCandidateCursor;
+        private int foodAnimalSearchBatches;
+        private boolean foodAnimalMoreBatchesPending;
         private Vec3 destination;
         private BlockPos targetBlock;
         private BlockPos lastTeleportTarget;

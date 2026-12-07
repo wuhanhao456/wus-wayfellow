@@ -13,6 +13,8 @@ final class GatherRetryPolicy {
     static final int REPATH_INTERVAL_TICKS = 10;
     static final int MAX_STAND_PATH_CANDIDATES_PER_ATTEMPT = 24;
     static final int MAX_NATURAL_TREE_RETRY_PASSES = 3;
+    static final int MAX_ANIMAL_PATH_CANDIDATES_PER_SEARCH = 12;
+    static final int MAX_ANIMAL_SEARCH_BATCHES_PER_SWEEP = 16;
 
     private GatherRetryPolicy() {
     }
@@ -214,5 +216,23 @@ final class GatherRetryPolicy {
             normalizedCandidateCursor(cursor, candidateCount) + Math.max(0, attempted),
             candidateCount
         );
+    }
+
+    record CandidateBatch(int startIndex, int endExclusive, int nextCursor, boolean sweepComplete) {
+    }
+
+    static CandidateBatch nextCandidateBatch(int cursor, int candidateCount, int batchSize) {
+        if (candidateCount <= 0 || batchSize <= 0) {
+            return new CandidateBatch(0, 0, 0, true);
+        }
+        int start = (cursor < 0 || cursor >= candidateCount) ? 0 : cursor;
+        int end = Math.min(candidateCount, start + batchSize);
+        boolean sweepComplete = end >= candidateCount;
+        int nextCursor = sweepComplete ? 0 : end;
+        return new CandidateBatch(start, end, nextCursor, sweepComplete);
+    }
+
+    static boolean hasMoreAnimalSearchBatches(CandidateBatch batch, int completedBatches) {
+        return batch != null && !batch.sweepComplete() && completedBatches < MAX_ANIMAL_SEARCH_BATCHES_PER_SWEEP;
     }
 }
