@@ -36,6 +36,19 @@ final class GatherCandidatePolicy {
         Map.entry("minecraft:amethyst_shard", Set.of("minecraft:amethyst_cluster"))
     );
 
+    private static final Set<String> WHEAT_SEED_PLANTS = Set.of(
+        "minecraft:grass",
+        "minecraft:short_grass",
+        "minecraft:tall_grass",
+        "minecraft:fern",
+        "minecraft:large_fern"
+    );
+
+    private static final Set<String> TALL_WHEAT_SEED_PLANTS = Set.of(
+        "minecraft:tall_grass",
+        "minecraft:large_fern"
+    );
+
     private GatherCandidatePolicy() {
     }
 
@@ -50,14 +63,7 @@ final class GatherCandidatePolicy {
     /** A random dry loot-table roll must not make the scanner reject gravel. */
     static boolean isProbabilisticKnownSource(String requestedSelector, String blockId) {
         return ("minecraft:flint".equals(requestedSelector) && "minecraft:gravel".equals(blockId))
-            || ("minecraft:wheat_seeds".equals(requestedSelector)
-                && Set.of(
-                    "minecraft:grass",
-                    "minecraft:short_grass",
-                    "minecraft:tall_grass",
-                    "minecraft:fern",
-                    "minecraft:large_fern"
-                ).contains(blockId));
+            || ("minecraft:wheat_seeds".equals(requestedSelector) && WHEAT_SEED_PLANTS.contains(blockId));
     }
 
     /**
@@ -71,7 +77,7 @@ final class GatherCandidatePolicy {
         boolean upperHalf
     ) {
         if (!"minecraft:wheat_seeds".equals(requestedSelector) || !upperHalf) return true;
-        return !Set.of("minecraft:tall_grass", "minecraft:large_fern").contains(blockId);
+        return !TALL_WHEAT_SEED_PLANTS.contains(blockId);
     }
 
     static boolean protectedHomeResource(

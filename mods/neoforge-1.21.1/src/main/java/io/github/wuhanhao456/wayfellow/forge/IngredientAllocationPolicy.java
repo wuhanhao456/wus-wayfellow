@@ -3,8 +3,10 @@ package io.github.wuhanhao456.wayfellow.forge;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.BiPredicate;
+import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
 import java.util.function.IntUnaryOperator;
 
@@ -24,6 +26,29 @@ final class IngredientAllocationPolicy {
         BiPredicate<Integer, Integer> matches,
         IntUnaryOperator stackCount
     ) {
+        return allocateExcludingOutput(
+            ingredientCount,
+            slotCount,
+            required,
+            matches,
+            stackCount,
+            null,
+            ""
+        );
+    }
+
+    static Result allocateExcludingOutput(
+        int ingredientCount,
+        int slotCount,
+        IntPredicate required,
+        BiPredicate<Integer, Integer> matches,
+        IntUnaryOperator stackCount,
+        IntFunction<String> slotItemId,
+        String excludedOutputItemId
+    ) {
+        String excluded = excludedOutputItemId == null
+            ? ""
+            : excludedOutputItemId.trim().toLowerCase(Locale.ROOT);
         List<Integer> allocation = new ArrayList<>();
         Map<Integer, Integer> used = new HashMap<>();
         for (int ingredient = 0; ingredient < ingredientCount; ingredient++) {
@@ -31,6 +56,12 @@ final class IngredientAllocationPolicy {
             int found = -1;
             int smallestRemainingStack = Integer.MAX_VALUE;
             for (int slot = 0; slot < slotCount; slot++) {
+                if (!excluded.isBlank() && slotItemId != null) {
+                    String candidateId = slotItemId.apply(slot);
+                    if (candidateId != null && candidateId.trim().toLowerCase(Locale.ROOT).equals(excluded)) {
+                        continue;
+                    }
+                }
                 if (!matches.test(ingredient, slot)) continue;
                 int remaining = stackCount.applyAsInt(slot) - used.getOrDefault(slot, 0);
                 if (remaining <= 0 || remaining >= smallestRemainingStack) continue;

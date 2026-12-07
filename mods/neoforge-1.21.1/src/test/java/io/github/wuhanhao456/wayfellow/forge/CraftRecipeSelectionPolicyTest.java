@@ -431,6 +431,45 @@ final class CraftRecipeSelectionPolicyTest {
         assertEquals(-1, CraftRecipeSelectionPolicy.choose("example:widget", List.of()));
     }
 
+    @Test
+    void deprioritizesSelfAcceptingConversionRecipesOverRealCraftingRecipes() {
+        CraftRecipeSelectionPolicy.Candidate selfAcceptingTag = candidate(
+            "quark:ladders_to_vanilla",
+            true,
+            true,
+            List.of(List.of("minecraft:ladder", "quark:oak_ladder"))
+        );
+        CraftRecipeSelectionPolicy.Candidate vanillaLadder = candidate(
+            "minecraft:ladder",
+            false,
+            false,
+            repeated(7, List.of("minecraft:stick"))
+        );
+        CraftRecipeSelectionPolicy.Candidate nonSelfModRecipe = candidate(
+            "example:custom_gadget",
+            false,
+            false,
+            slots("minecraft:iron_ingot", "minecraft:stick")
+        );
+        CraftRecipeSelectionPolicy.Candidate selfModRecipe = candidate(
+            "example:custom_gadget_convert",
+            false,
+            true,
+            List.of(List.of("example:custom_gadget", "example:other_gadget"))
+        );
+
+        assertTrue(CraftRecipeSelectionPolicy.hasSelfAcceptingSlot("minecraft:ladder", selfAcceptingTag));
+        assertFalse(CraftRecipeSelectionPolicy.hasSelfAcceptingSlot("minecraft:ladder", vanillaLadder));
+        assertEquals(1, CraftRecipeSelectionPolicy.choose(
+            "minecraft:ladder",
+            List.of(selfAcceptingTag, vanillaLadder)
+        ));
+        assertEquals(1, CraftRecipeSelectionPolicy.choose(
+            "example:custom_gadget",
+            List.of(selfModRecipe, nonSelfModRecipe)
+        ));
+    }
+
     private void assertCanonical(String itemId, List<List<String>> ingredients) {
         CraftRecipeSelectionPolicy.Candidate official = candidate(itemId, false, false, ingredients);
         assertTrue(CraftRecipeSelectionPolicy.isCanonicalVanillaRecipe(itemId, official), itemId);

@@ -458,6 +458,29 @@ final class DeepMiningPolicy {
         return Math.max(0, targetAgeTicks) >= RESOURCE_TARGET_TIMEOUT_TICKS;
     }
 
+    enum PreflightGoalAction {
+        QUEUE_NEW,
+        REUSE_HEAD,
+        SKIP_ANCESTOR
+    }
+
+    static PreflightGoalAction preflightGoalAction(
+        List<String> activeGoalSelectors,
+        String requestedSelector
+    ) {
+        if (activeGoalSelectors == null || activeGoalSelectors.isEmpty()
+            || requestedSelector == null || requestedSelector.isBlank()) {
+            return PreflightGoalAction.QUEUE_NEW;
+        }
+        if (requestedSelector.equals(activeGoalSelectors.get(0))) {
+            return PreflightGoalAction.REUSE_HEAD;
+        }
+        if (activeGoalSelectors.contains(requestedSelector)) {
+            return PreflightGoalAction.SKIP_ANCESTOR;
+        }
+        return PreflightGoalAction.QUEUE_NEW;
+    }
+
     static boolean resourceChaseOwnsMovement(boolean activeTarget, int chaseStartedTick) {
         return activeTarget && chaseStartedTick > 0;
     }

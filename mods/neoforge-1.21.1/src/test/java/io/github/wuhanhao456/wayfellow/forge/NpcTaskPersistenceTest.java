@@ -444,6 +444,39 @@ final class NpcTaskPersistenceTest {
         assertEquals(1, value.getAsJsonArray("skippedFoodAnimalTargets").size());
     }
 
+    @Test
+    void roundTripsResolvedSmeltInputItemIdAcrossCheckpoints() {
+        JsonObject spec = spec("smelt");
+        spec.addProperty("itemId", "minecraft:iron_ingot");
+        spec.addProperty("count", 4);
+        JsonObject checkpoint = new JsonObject();
+        checkpoint.addProperty("initialized", true);
+        checkpoint.addProperty("requestedCount", 4);
+        checkpoint.addProperty("loaded", 2);
+        checkpoint.addProperty("outputItemId", "minecraft:iron_ingot");
+        checkpoint.addProperty("smeltInputItemId", "minecraft:raw_iron");
+
+        NpcTaskPersistence.WorkState smelt = new NpcTaskPersistence.WorkState(
+            "smelt-output-id-reload",
+            "smelt",
+            spec,
+            new JsonObject(),
+            "FOLLOW",
+            50,
+            "",
+            checkpoint
+        );
+        NpcTaskPersistence.SchedulerState restored = NpcTaskPersistence.decodeCompressed(
+            NpcTaskPersistence.encodeCompressed(
+                new NpcTaskPersistence.SchedulerState(1, "ready", smelt, List.of())
+            )
+        );
+
+        JsonObject value = restored.active().checkpoint();
+        assertEquals("minecraft:iron_ingot", value.get("outputItemId").getAsString());
+        assertEquals("minecraft:raw_iron", value.get("smeltInputItemId").getAsString());
+    }
+
     private static NpcTaskPersistence.WorkState work(String id, String kind, int priority, String reason, int completed) {
         JsonObject spec = spec(kind);
         JsonObject checkpoint = new JsonObject();

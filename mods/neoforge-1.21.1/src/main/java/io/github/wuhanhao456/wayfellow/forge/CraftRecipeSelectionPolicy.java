@@ -102,8 +102,21 @@ final class CraftRecipeSelectionPolicy {
         if (namespace(candidate.recipeId()).equals(namespace(outputId))) score += 10_000;
         if (candidate.inventoryReady()) score += 1_000;
         if (candidate.inventoryCraftable()) score += 100;
+        if (hasSelfAcceptingSlot(outputId, candidate)) {
+            score -= 500_000;
+            if (nonEmptySlots(candidate.ingredientOptions()) == 1) score -= 250_000;
+        }
         score -= nonEmptySlots(candidate.ingredientOptions());
         return score;
+    }
+
+    static boolean hasSelfAcceptingSlot(String outputItemId, Candidate candidate) {
+        String outputId = normalize(outputItemId);
+        if (outputId.isBlank() || candidate == null) return false;
+        for (List<String> slot : nonEmptySlotsList(candidate.ingredientOptions())) {
+            if (slot.contains(outputId)) return true;
+        }
+        return false;
     }
 
     /**

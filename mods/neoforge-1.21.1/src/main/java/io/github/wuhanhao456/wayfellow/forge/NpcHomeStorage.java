@@ -4,6 +4,7 @@ import io.github.wuhanhao456.wayfellow.forge.storage.StorageContainers;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -22,6 +23,8 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.ChestType;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -226,17 +229,34 @@ final class NpcHomeStorage {
         if (!hasStorageBoundary(home) || !home.dimension().equals(level.dimension())) return List.of();
         Bounds bounds = home.bounds();
         int margin = allowOutside ? HomeStorageAreaPolicy.OUTSIDE_MARGIN : 0;
+        int minX = bounds.min().getX() - margin;
+        int minY = bounds.min().getY();
+        int minZ = bounds.min().getZ() - margin;
+        int maxX = bounds.max().getX() + margin;
+        int maxY = bounds.max().getY();
+        int maxZ = bounds.max().getZ() + margin;
+        int minChunkX = SectionPos.blockToSectionCoord(minX);
+        int maxChunkX = SectionPos.blockToSectionCoord(maxX);
+        int minChunkZ = SectionPos.blockToSectionCoord(minZ);
+        int maxChunkZ = SectionPos.blockToSectionCoord(maxZ);
         List<StorageTarget> result = new ArrayList<>();
         Set<BlockPos> seen = new HashSet<>();
-        for (BlockPos mutable : BlockPos.betweenClosed(
-            bounds.min().offset(-margin, 0, -margin), bounds.max().offset(margin, 0, margin))) {
-            BlockPos position = mutable.immutable();
-            if (seen.contains(position) || !level.hasChunkAt(position)
-                || !isStorageContainer(level, position, level.getBlockEntity(position))) continue;
-            StorageTarget target = storageTarget(level, home, position, allowOutside);
-            if (target == null) continue;
-            seen.addAll(target.blocks());
-            result.add(target);
+        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+            for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null) continue;
+                for (Map.Entry<BlockPos, BlockEntity> entry : chunk.getBlockEntities().entrySet()) {
+                    BlockPos position = entry.getKey();
+                    if (position.getX() < minX || position.getX() > maxX
+                        || position.getY() < minY || position.getY() > maxY
+                        || position.getZ() < minZ || position.getZ() > maxZ) continue;
+                    if (seen.contains(position) || !isStorageContainer(level, position, entry.getValue())) continue;
+                    StorageTarget target = storageTarget(level, home, position, allowOutside);
+                    if (target == null) continue;
+                    seen.addAll(target.blocks());
+                    result.add(target);
+                }
+            }
         }
         result.sort(Comparator
             .comparingInt((StorageTarget target) -> target.blocks().stream().allMatch(p -> isIndoorStorage(level, home, p)) ? 0 : 1)
@@ -359,14 +379,27 @@ final class NpcHomeStorage {
         if (!home.dimension().equals(level.dimension())) return List.of();
         int radius = HomeStoragePolicy.clampRadius(requestedRadius);
         BlockPos origin = home.position();
+        int minX = origin.getX() - radius;
+        int maxX = origin.getX() + radius;
+        int minY = origin.getY() - 8;
+        int maxY = origin.getY() + 8;
+        int minZ = origin.getZ() - radius;
+        int maxZ = origin.getZ() + radius;
+        int minChunkX = SectionPos.blockToSectionCoord(minX);
+        int maxChunkX = SectionPos.blockToSectionCoord(maxX);
+        int minChunkZ = SectionPos.blockToSectionCoord(minZ);
+        int maxChunkZ = SectionPos.blockToSectionCoord(maxZ);
         List<BlockPos> result = new ArrayList<>();
-        for (int y = -8; y <= 8; y++) {
-            for (int x = -radius; x <= radius; x++) {
-                for (int z = -radius; z <= radius; z++) {
-                    BlockPos position = origin.offset(x, y, z);
-                    if (!level.hasChunkAt(position)) continue;
-                    BlockEntity blockEntity = level.getBlockEntity(position);
-                    if (isStorageContainer(level, position, blockEntity)) {
+        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+            for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null) continue;
+                for (Map.Entry<BlockPos, BlockEntity> entry : chunk.getBlockEntities().entrySet()) {
+                    BlockPos position = entry.getKey();
+                    if (position.getX() < minX || position.getX() > maxX
+                        || position.getY() < minY || position.getY() > maxY
+                        || position.getZ() < minZ || position.getZ() > maxZ) continue;
+                    if (isStorageContainer(level, position, entry.getValue())) {
                         result.add(position.immutable());
                     }
                 }
@@ -384,17 +417,52 @@ final class NpcHomeStorage {
         if (!home.dimension().equals(level.dimension())) return null;
         int radius = HomeStoragePolicy.clampRadius(requestedRadius);
         BlockPos origin = home.position();
+        int minX = origin.getX() - radius;
+        int maxX = origin.getX() + radius;
+        int minY = Math.max(level.getMinBuildHeight(), origin.getY() - 8);
+        int maxY = Math.min(level.getMaxBuildHeight() - 1, origin.getY() + 8);
+        int minZ = origin.getZ() - radius;
+        int maxZ = origin.getZ() + radius;
+        int minChunkX = SectionPos.blockToSectionCoord(minX);
+        int maxChunkX = SectionPos.blockToSectionCoord(maxX);
+        int minChunkZ = SectionPos.blockToSectionCoord(minZ);
+        int maxChunkZ = SectionPos.blockToSectionCoord(maxZ);
+        int minSecY = SectionPos.blockToSectionCoord(minY);
+        int maxSecY = SectionPos.blockToSectionCoord(maxY);
         BlockPos best = null;
         double bestDistance = Double.MAX_VALUE;
-        for (int y = -8; y <= 8; y++) {
-            for (int x = -radius; x <= radius; x++) {
-                for (int z = -radius; z <= radius; z++) {
-                    BlockPos position = origin.offset(x, y, z);
-                    if (!level.hasChunkAt(position) || !level.getBlockState(position).is(Blocks.CRAFTING_TABLE)) continue;
-                    double distance = position.distSqr(origin);
-                    if (distance < bestDistance) {
-                        best = position.immutable();
-                        bestDistance = distance;
+        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+            int chunkMinX = Math.max(minX, SectionPos.sectionToBlockCoord(cx));
+            int chunkMaxX = Math.min(maxX, SectionPos.sectionToBlockCoord(cx) + 15);
+            for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null) continue;
+                int chunkMinZ = Math.max(minZ, SectionPos.sectionToBlockCoord(cz));
+                int chunkMaxZ = Math.min(maxZ, SectionPos.sectionToBlockCoord(cz) + 15);
+                LevelChunkSection[] sections = chunk.getSections();
+                for (int secY = minSecY; secY <= maxSecY; secY++) {
+                    int secIndex = level.getSectionIndexFromSectionY(secY);
+                    if (secIndex < 0 || secIndex >= sections.length) continue;
+                    LevelChunkSection section = sections[secIndex];
+                    if (section == null || section.hasOnlyAir() || !section.maybeHas(s -> s.is(Blocks.CRAFTING_TABLE))) continue;
+                    int secMinY = Math.max(minY, SectionPos.sectionToBlockCoord(secY));
+                    int secMaxY = Math.min(maxY, SectionPos.sectionToBlockCoord(secY) + 15);
+                    for (int y = secMinY; y <= secMaxY; y++) {
+                        int ly = y & 15;
+                        for (int x = chunkMinX; x <= chunkMaxX; x++) {
+                            int lx = x & 15;
+                            for (int z = chunkMinZ; z <= chunkMaxZ; z++) {
+                                if (!section.getBlockState(lx, ly, z & 15).is(Blocks.CRAFTING_TABLE)) continue;
+                                double dx = x - origin.getX();
+                                double dy = y - origin.getY();
+                                double dz = z - origin.getZ();
+                                double distance = dx * dx + dy * dy + dz * dz;
+                                if (distance < bestDistance) {
+                                    best = new BlockPos(x, y, z);
+                                    bestDistance = distance;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -422,26 +490,34 @@ final class NpcHomeStorage {
         int radius = Math.max(1, Math.min(12, requestedRadius));
         BlockPos origin = preferredAnchor == null ? home.position() : preferredAnchor;
         List<BlockPos> candidates = new ArrayList<>();
+        BlockPos.MutableBlockPos position = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos support = new BlockPos.MutableBlockPos();
         for (int y = -4; y <= 4; y++) {
             for (int x = -radius; x <= radius; x++) {
                 for (int z = -radius; z <= radius; z++) {
                     if (x == 0 && z == 0 && y == 0) continue;
-                    BlockPos position = origin.offset(x, y, z);
+                    position.set(origin.getX() + x, origin.getY() + y, origin.getZ() + z);
                     if (!level.hasChunkAt(position) || !level.getWorldBorder().isWithinBounds(position)) continue;
                     if (position.equals(home.position())) continue;
-                    if (!allowedPosition.test(position)) continue;
                     BlockState state = level.getBlockState(position);
-                    BlockPos support = position.below();
                     if (!state.canBeReplaced() || !level.getFluidState(position).isEmpty()) continue;
-                    if (!level.getBlockState(support).isFaceSturdy(level, support, net.minecraft.core.Direction.UP)) continue;
+                    support.set(position.getX(), position.getY() - 1, position.getZ());
+                    if (!level.getBlockState(support).isFaceSturdy(level, support, Direction.UP)) continue;
                     candidates.add(position.immutable());
                 }
             }
         }
         candidates.sort(Comparator
-            .comparingDouble((BlockPos position) -> position.distSqr(origin))
-            .thenComparingDouble(position -> position.distSqr(home.position())));
-        return candidates.isEmpty() ? null : candidates.get(0);
+            .comparingDouble((BlockPos candidate) -> candidate.distSqr(origin))
+            .thenComparingDouble(candidate -> candidate.distSqr(home.position())));
+        long deadline = System.nanoTime() + 8_000_000L;
+        int tested = 0;
+        for (BlockPos candidate : candidates) {
+            if (tested >= 4 && System.nanoTime() > deadline) break;
+            tested++;
+            if (allowedPosition.test(candidate)) return candidate;
+        }
+        return null;
     }
 
     static BedPlacement findSafeBedPlacement(
@@ -456,16 +532,19 @@ final class NpcHomeStorage {
         BlockPos origin = preferredAnchor == null ? home.position() : preferredAnchor;
         List<BedPlacement> candidates = new ArrayList<>();
         Direction[] directions = { Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST };
+        BlockPos.MutableBlockPos foot = new BlockPos.MutableBlockPos();
         for (int y = -4; y <= 4; y++) {
             for (int x = -radius; x <= radius; x++) {
                 for (int z = -radius; z <= radius; z++) {
-                    BlockPos foot = origin.offset(x, y, z);
-                    if (foot.equals(home.position()) || !allowedFoot.test(foot)) continue;
+                    foot.set(origin.getX() + x, origin.getY() + y, origin.getZ() + z);
+                    if (foot.equals(home.position()) || !isSafeBedCell(level, foot)) continue;
+                    BlockPos immutableFoot = foot.immutable();
+                    if (!allowedFoot.test(immutableFoot)) continue;
                     for (Direction facing : directions) {
-                        BlockPos head = foot.relative(facing);
+                        BlockPos head = immutableFoot.relative(facing);
                         if (head.equals(home.position())) continue;
-                        if (!isSafeBedCell(level, foot) || !isSafeBedCell(level, head)) continue;
-                        candidates.add(new BedPlacement(foot.immutable(), facing));
+                        if (!isSafeBedCell(level, head)) continue;
+                        candidates.add(new BedPlacement(immutableFoot, facing));
                     }
                 }
             }

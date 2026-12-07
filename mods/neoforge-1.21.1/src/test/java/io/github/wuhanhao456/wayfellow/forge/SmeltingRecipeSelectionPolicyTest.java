@@ -41,4 +41,28 @@ final class SmeltingRecipeSelectionPolicyTest {
         ));
         assertEquals(-1, SmeltingRecipeSelectionPolicy.choose(List.of(), Set.of(), List.of()));
     }
+
+    @Test
+    void resolvesConcreteSmeltingInputFromOutputRecipeOptions() {
+        assertEquals("minecraft:iron_ore", SmeltingRecipeSelectionPolicy.selectInputItemId(
+            List.of("minecraft:raw_iron", "minecraft:iron_ore", "minecraft:deepslate_iron_ore"),
+            Set.of("minecraft:iron_ore"),
+            List.of("minecraft:raw_iron")
+        ));
+        assertEquals("minecraft:raw_iron", SmeltingRecipeSelectionPolicy.selectInputItemId(
+            List.of("minecraft:iron_ore", "minecraft:raw_iron"),
+            Set.of(),
+            List.of("minecraft:raw_iron")
+        ));
+        assertEquals("minecraft:iron_ore", SmeltingRecipeSelectionPolicy.selectInputItemId(
+            List.of("minecraft:air", "minecraft:iron_ore", "minecraft:raw_iron"),
+            Set.of(),
+            List.of("minecraft:gold_ore")
+        ));
+        assertEquals("", SmeltingRecipeSelectionPolicy.selectInputItemId(
+            List.of("minecraft:air", " "),
+            Set.of("minecraft:iron_ore"),
+            List.of("minecraft:raw_iron")
+        ));
+    }
 }
